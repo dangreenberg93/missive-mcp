@@ -46,3 +46,11 @@ If Claude also has the **Voyager MCP** connector enabled, see the Voyager-specif
 ## Formatting
 
 Draft bodies can be HTML or plain text; line breaks and paragraphs are kept. Write only your own message: the quoted history is added for you. With `add_default_signature: true`, do not type a signature block.
+
+## Tables
+
+Use a table for any list of 2 or more items with quantities, dates or prices. Pass the data in `tables` and put `{{table1}}` on its own line in the body. Do not write table HTML yourself: the house style is applied for you.
+
+- Only the columns the reader needs. Write cells as they should appear: thousands commas, a unit on every quantity, dates like Aug 3.
+- For a revision, shade what changed with `highlight_rows`. Use `total_row` when the last row is a total.
+- Check `verified` and `stored_tables` in the result.

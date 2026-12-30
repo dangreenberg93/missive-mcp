@@ -208,3 +208,21 @@ test('the client retries a 429 and stays under the concurrency limit', async () 
   await Promise.all(Array.from({ length: 20 }, () => api.get('/users')));
   assert.equal(missive.maxActive, 4);
 });
+
+test('a table reaches Missive whole, and one Missive altered is reported', async () => {
+  const args = {
+    conversation_id: CONVERSATION,
+    body: 'Hi\n\n{{table1}}',
+    tables: [{ columns: ['Item', 'Qty'], rows: [['Caps', 5], ['Jars', 6]] }],
+  };
+  const good = await connect();
+  const { data } = await good.call('reply_to_conversation', args);
+  assert.equal(data.verified, true);
+  assert.equal(data.stored_tables, 1);
+  assert.equal(sentDraft(good.missive).tables, undefined);
+
+  const flattened = await connect({ sanitize: (html) => html.replace(/<\/?(table|tbody|tr|td|th)[^>]*>/g, ' ') });
+  const bad = await flattened.call('reply_to_conversation', args);
+  assert.equal(bad.isError, true);
+  assert.match(bad.data.problems.join(), /changed a table/);
+});

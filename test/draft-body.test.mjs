@@ -18,7 +18,6 @@ test('text that Missive would delete is escaped', () => {
 test('real HTML is left alone', () => {
   for (const html of [
     'Hi<br><br><a href="https://example.com?a=1&amp;b=2">link</a> <b>bold</b>',
-    '<table style="x"><tr><td><p>a</p></td></tr></table>',
     '<div>One</div><div><br></div><div>Two</div>',
   ]) {
     assert.equal(toDraftHtml(html), html);

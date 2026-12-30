@@ -32,6 +32,7 @@ Deploy with `scripts/deploy-cloud-run.sh` from a clean, pushed checkout, so that
 - `src/server.ts` — remote mode: Express server with OAuth, StreamableHTTPServerTransport
 
 - `src/mcp-server.ts` — builds the server for both modes; adds annotations and strict input schemas to every tool
+- `src/email-table.ts` — the one house style for tables in emails (`tables` field, Markdown and plain HTML tables all go through it)
 - `src/tool-catalog.ts` — read / write / destructive for every tool. A new tool must be added here
 
 ### API Client

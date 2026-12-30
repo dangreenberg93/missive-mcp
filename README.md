@@ -127,6 +127,16 @@ Use list_conversations with inbox=true to see recent conversations.
 3. Use reply_to_conversation to draft the reply, then send it from Missive
 ```
 
+### Put a table in an email
+```
+reply_to_conversation
+  body:   "Hi Sam -\n\nHere is the plan:\n\n{{table1}}\n\nDoes Tuesday work?"
+  tables: [{ "columns": ["Item", "Quantity", "Ship date"],
+             "rows": [["Caps", "1,200 cases", "Aug 3"], ["Jars", "800 cases", "Aug 5"]],
+             "highlight_rows": [2] }]
+```
+Markdown and plain HTML tables in the body get the same style.
+
 ### Search for emails from a domain
 ```
 Use list_conversations with domain="example.com"

@@ -7,6 +7,15 @@
  * We therefore normalize the body before sending and compare what was stored afterwards.
  */
 
+import {
+  renderEmailTable,
+  replaceHtmlTables,
+  replaceMarkdownTables,
+  styleHtmlTable,
+  wrapInHouseFont,
+  type EmailTable,
+} from './email-table.js';
+
 const HTML_TAGS = new Set(
   (
     'a abbr address article b big blockquote body br caption center cite code col colgroup dd del div dl dt em ' +
@@ -15,19 +24,49 @@ const HTML_TAGS = new Set(
   ).split(' ')
 );
 
+/** What a table cell may contain. Anything else could break out of the cell. */
+const CELL_TAGS = new Set('a b br em font i s small span strong sub sup u'.split(' '));
+
 const BLOCK_TAG = /<(br|div|p|table|ul|ol|li|h[1-6]|blockquote|pre|hr)\b/i;
 
-/** Escape every `<` that does not open or close a complete, known HTML tag. */
-function escapeStrayAngles(html: string): string {
+/** Escape every `<` that does not open or close a complete tag from `allowed`. */
+function escapeStrayAngles(html: string, allowed = HTML_TAGS): string {
   return html.replace(/<(?:(\/?)([a-z][a-z0-9]*)(\s[^<>]*|\/)?>)?/gi, (match, _slash, name?: string) =>
-    name && HTML_TAGS.has(name.toLowerCase()) ? match : match.replace('<', '&lt;').replace(/>$/, '&gt;')
+    name && allowed.has(name.toLowerCase()) ? match : match.replace('<', '&lt;').replace(/>$/, '&gt;')
   );
 }
 
-/** Turn a caller-supplied body (HTML or plain text) into HTML that Missive stores unchanged. */
-export function toDraftHtml(body: string): string {
+/** Cell text to HTML: **bold** and simple inline tags work, line breaks are kept. */
+function cellHtml(text: string): string {
+  return escapeStrayAngles(text.trim(), CELL_TAGS)
+    .replace(/\*\*(\S(?:.*?\S)?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\r\n?|\n/g, '<br>');
+}
+
+const SPACER_OR_OPEN_TAG = /(<div><br><\/div>|<(div|td|li|blockquote|body)\b[^>]*>)\s*$/i;
+
+/** Puts a table where `marker` stands, with one blank line above and below it. */
+function placeTable(html: string, marker: string, table: string): string {
+  const at = html.indexOf(marker);
+  const before = html.slice(0, at).replace(/(\s|<br\s*\/?>)+$/i, '');
+  const after = html.slice(at + marker.length).replace(/^(\s|<br\s*\/?>)+/i, '');
+  let gapAbove = '';
+  if (before && !SPACER_OR_OPEN_TAG.test(html.slice(0, at))) {
+    gapAbove = /<\/(div|p|table|ul|ol|h[1-6])>$/i.test(before) ? '<br>' : '<br><br>';
+  }
+  const gapBelow = after && !/^(<\/|<div><br><\/div>)/i.test(after) ? '<br>' : '';
+  // A spacer or an opening tag right above ends in <br> or >, which must stay.
+  return (gapAbove ? before + gapAbove : html.slice(0, at)) + table + gapBelow + after;
+}
+
+/**
+ * Turn a caller-supplied body (HTML or plain text) into HTML that Missive stores unchanged.
+ * `{{table1}}` in the body marks where the first of `tables` goes, and so on.
+ */
+export function toDraftHtml(body: string, tables: EmailTable[] = []): string {
   let html = body
     .trim()
+    .replace(/\r\n?/g, '\n')
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<(style|script|title)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
     // Whatever is left of these has no closing tag, and would swallow the rest of the body.
@@ -35,19 +74,35 @@ export function toDraftHtml(body: string): string {
 
   html = escapeStrayAngles(html);
 
-  if (!BLOCK_TAG.test(html)) {
-    return html.replace(/\r\n?/g, '\n').replace(/\n/g, '<br>');
-  }
+  // Tables come out first, so that the paragraph handling below cannot touch their cells.
+  const placed: string[] = [];
+  const take = (table: string) => `\uE000${placed.push(table) - 1}\uE001`;
+  html = replaceHtmlTables(html, (table) => take(styleHtmlTable(table)));
+  html = replaceMarkdownTables(html, cellHtml, take);
+  tables.forEach((table, index) => {
+    const marker = `{{table${index + 1}}}`;
+    if (html.split(marker).length !== 2) {
+      throw new Error(`Put ${marker} exactly once in the body, on its own line, where table ${index + 1} belongs.`);
+    }
+    html = html.replace(marker, take(renderEmailTable(table, cellHtml)));
+  });
+  const unused = html.match(/\{\{table\d*\}\}/);
+  if (unused) throw new Error(`The body has ${unused[0]}, but no such table was passed in tables.`);
 
-  // Missive renders <p> without spacing; its docs ask for <div> plus an empty <div>.
-  // Tables are left alone: an extra spacer inside a cell would change the layout.
-  if (/<p[\s>]/i.test(html) && !/<table\b/i.test(html)) {
+  if (!BLOCK_TAG.test(html)) {
+    html = html.replace(/\n/g, '<br>');
+  } else if (/<p[\s>]/i.test(html)) {
+    // Missive renders <p> without spacing; its docs ask for <div> plus an empty <div>.
     html = html
       .replace(/<p(\s[^>]*)?>/gi, '<div$1>')
       .replace(/<\/p\s*>/gi, '</div><div><br></div>')
       .replace(/(<div><br><\/div>\s*)+$/, '');
   }
-  return html;
+
+  placed.forEach((table, index) => {
+    html = placeTable(html, `\uE000${index}\uE001`, table);
+  });
+  return placed.length > 0 ? wrapInHouseFont(html) : html;
 }
 
 const ENTITIES: Record<string, string> = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };

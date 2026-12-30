@@ -19,6 +19,7 @@ import type {
 } from '../types/missive.js';
 import type { MissiveClient } from '../client.js';
 import { authoredPart, bodyWasStored, hasContent, htmlToText, toDraftHtml } from '../draft-body.js';
+import { tableShape, type EmailTable } from '../email-table.js';
 import { conversationIdOf, fetchMessageById, hydrateMessageBodies } from '../message-fetch.js';
 import { errorResult, jsonResult } from './result.js';
 
@@ -86,7 +87,44 @@ function bodySchema() {
     .string()
     .describe(
       'Your message only, as HTML or plain text (line breaks are kept). Do not include quoted history. ' +
-        'Never pass an empty body.'
+        'Never pass an empty body. For a table, use the tables field, not HTML or Markdown.'
+    );
+}
+
+function tablesSchema() {
+  return z
+    .array(
+      z
+        .object({
+          columns: z
+            .array(
+              z.union([
+                z.string(),
+                z.object({ header: z.string(), align: z.enum(['left', 'right', 'center']).optional() }).strict(),
+              ])
+            )
+            .min(1)
+            .max(12)
+            .describe('Column headers, in order. Only the columns the reader needs. Left-aligned unless set.'),
+          rows: z
+            .array(z.array(z.union([z.string(), z.number(), z.null()])))
+            .min(1)
+            .max(200)
+            .describe(
+              'One array per row, one cell per column, written exactly as it should appear ("1,200 cases", "Aug 3"). **bold** and links work.'
+            ),
+          highlight_rows: z
+            .array(z.number().int().min(1))
+            .optional()
+            .describe('Rows to shade, counted from 1, such as what changed in a revision'),
+          total_row: z.boolean().optional().describe('Show the last row in bold as a total'),
+        })
+        .strict()
+    )
+    .max(10)
+    .optional()
+    .describe(
+      'Tables, styled for you. Put {{table1}} on its own line in the body where the first goes, {{table2}} for the second, and so on. Use one for any list of 2 or more items with quantities, dates or prices.'
     );
 }
 
@@ -207,6 +245,7 @@ interface DraftInput {
   bcc_fields?: EmailAddress[];
   subject: string;
   body: string;
+  tables?: EmailTable[];
   conversation?: string;
   from_field?: EmailAddress;
   attachments?: { base64_data: string; filename: string }[];
@@ -222,6 +261,13 @@ function findProblems(sent: DraftInput, stored: Message): string[] {
   if (!bodyWasStored(sent.body, stored.body ?? '')) {
     problems.push('Missive did not store the whole body. Compare stored_text with what you sent.');
   }
+  const wanted = tableShape(sent.body);
+  const got = tableShape(authoredPart(stored.body ?? ''));
+  if (wanted.tables !== got.tables || wanted.rows !== got.rows || wanted.cells !== got.cells) {
+    problems.push(
+      `Missive changed a table: sent ${wanted.rows} rows and ${wanted.cells} cells, stored ${got.rows} and ${got.cells}.`
+    );
+  }
   const conversationId = conversationIdOf(stored);
   if (sent.conversation && conversationId !== sent.conversation) {
     problems.push(
@@ -232,7 +278,8 @@ function findProblems(sent: DraftInput, stored: Message): string[] {
 }
 
 async function createAndVerifyDraft(client: MissiveClient, input: DraftInput) {
-  const draft: DraftInput = { ...input, body: toDraftHtml(input.body) };
+  const { tables, ...rest } = input;
+  const draft: DraftInput = { ...rest, body: toDraftHtml(input.body, tables) };
   if (!hasContent(draft.body)) {
     return errorResult('The body is empty. No draft was created.');
   }
@@ -268,11 +315,13 @@ async function createAndVerifyDraft(client: MissiveClient, input: DraftInput) {
       draft_id: id,
       conversation_id: conversationId,
       link: `https://mail.missiveapp.com/#inbox/conversations/${conversationId}`,
+      app_link: `missive://mail.missiveapp.com/#inbox/conversations/${conversationId}`,
       from_field: stored?.from_field ?? draft.from_field,
       to_fields: draft.to_fields,
       cc_fields: draft.cc_fields,
       bcc_fields: draft.bcc_fields,
       subject: draft.subject,
+      stored_tables: (stored && tableShape(authoredPart(stored.body ?? '')).tables) || undefined,
       stored_text: stored && htmlToText(authoredPart(stored.body ?? '')),
       next_step: verified
         ? 'Not sent. A person reviews and sends it from Missive.'
@@ -333,6 +382,7 @@ To change a draft, delete it with delete_draft and create it again: Missive has 
       inputSchema: {
         conversation_id: z.string().uuid().describe('The conversation ID to reply in'),
         body: bodySchema(),
+        tables: tablesSchema(),
         reply_to_message_id: z
           .string()
           .uuid()
@@ -390,6 +440,7 @@ To change a draft, delete it with delete_draft and create it again: Missive has 
         cc_fields: cc.length > 0 ? cc : undefined,
         bcc_fields: params.bcc_fields,
         body: params.body,
+        tables: params.tables,
         from_field: from,
         attachments: params.attachments,
         quote_previous_message:
@@ -412,6 +463,7 @@ The draft is NOT sent: a person reviews and sends it from Missive. It is read ba
         bcc_fields: z.array(emailAddressSchema()).optional().describe('BCC recipients'),
         subject: z.string().max(998).describe('Email subject line'),
         body: bodySchema(),
+        tables: tablesSchema(),
         from_field: fromFieldSchema(),
         attachments: attachmentsSchema(),
         add_default_signature: signatureSchema(),
