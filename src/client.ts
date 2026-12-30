@@ -12,14 +12,34 @@ import {
 const BASE_URL = 'https://public.missiveapp.com/v1';
 const REQUEST_TIMEOUT = 30000;
 
+// Missive allows 5 concurrent requests per user; stay under it.
+const MAX_CONCURRENT = 4;
+const MAX_ATTEMPTS = 3;
+const MAX_RETRY_WAIT_SECONDS = 10;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   body?: unknown;
   params?: Record<string, string | number | boolean | undefined>;
 }
 
+function retryWaitSeconds(error: unknown, method: string, attempt: number): number | undefined {
+  if (error instanceof RateLimitError) {
+    const wait = error.retryAfter || attempt;
+    return wait <= MAX_RETRY_WAIT_SECONDS ? wait : undefined;
+  }
+  if (method === 'GET' && error instanceof MissiveAPIError && [502, 503, 504].includes(error.status)) {
+    return attempt;
+  }
+  return undefined;
+}
+
 export class MissiveClient {
   private readonly token: string;
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
 
   constructor(token: string) {
     if (!token) {
@@ -33,9 +53,41 @@ export class MissiveClient {
     this.token = token;
   }
 
+  /**
+   * Queue for a slot, then run. A 429 is retried for any method, since Missive did not process
+   * the request; a 5xx only for GET, since a write may have gone through.
+   */
   private async request<T>(
     path: string,
     options: RequestOptions = {}
+  ): Promise<T> {
+    if (this.active >= MAX_CONCURRENT) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    } else {
+      this.active++;
+    }
+
+    try {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await this.requestOnce<T>(path, options);
+        } catch (error) {
+          const wait = retryWaitSeconds(error, options.method ?? 'GET', attempt);
+          if (wait === undefined || attempt >= MAX_ATTEMPTS) throw error;
+          await sleep(wait * 1000);
+        }
+      }
+    } finally {
+      // Hand the slot straight to the next waiter, or free it.
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.active--;
+    }
+  }
+
+  private async requestOnce<T>(
+    path: string,
+    options: RequestOptions
   ): Promise<T> {
     const { method = 'GET', body, params } = options;
 
@@ -83,7 +135,13 @@ export class MissiveClient {
       }
       if (error instanceof Error) {
         if (error.name === 'AbortError') {
-          throw new MissiveAPIError('Request timeout', 408, 'TIMEOUT');
+          throw new MissiveAPIError(
+            method === 'GET'
+              ? 'Request timeout'
+              : 'Request timeout. The change may still have been applied: check before retrying.',
+            408,
+            'TIMEOUT'
+          );
         }
         // Redact token from any error message
         const safeMessage = error.message.replace(this.token, '[REDACTED]');

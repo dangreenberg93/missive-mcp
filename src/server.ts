@@ -7,33 +7,24 @@
  * the standard MCP OAuth flow. Our server IS the OAuth authorization server.
  */
 
-import { readFileSync } from 'fs';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
 import { randomBytes } from 'crypto';
 import express from 'express';
 import cors from 'cors';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import {
+  getOAuthProtectedResourceMetadataUrl,
+  mcpAuthRouter,
+} from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { redirectUriMatches } from '@modelcontextprotocol/sdk/server/auth/handlers/authorize.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { MissiveOAuthProvider } from './auth/provider.js';
 import { renderAuthorizeForm } from './auth/authorize-page.js';
-import { hashPat, storeUser, storeCode } from './auth/storage.js';
+import { getClient, hashPat, storeUser, storeCode } from './auth/storage.js';
 import { MissiveClient, getClientForToken } from './client.js';
 import type { ClientResolver } from './types/tools.js';
 import type { OrganizationsResponse } from './types/missive.js';
-import { registerReferenceTools } from './tools/reference.js';
-import { registerConversationTools } from './tools/conversations.js';
-import { registerMessageTools } from './tools/messages.js';
-import { registerDraftTools } from './tools/drafts.js';
-import { registerAttachmentTools } from './tools/attachments.js';
-import { registerContactTools } from './tools/contacts.js';
-import { registerManagementTools } from './tools/management.js';
-import { loadMcpInstructions } from './instructions.js';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
+import { createMcpServer } from './mcp-server.js';
 
 // --- Config ---
 
@@ -64,36 +55,25 @@ const resolveClient: ClientResolver = (extra) => {
   return getClientForToken(token);
 };
 
-// --- MCP Server factory ---
-
-function createMcpServer(): McpServer {
-  const instructions = loadMcpInstructions();
-
-  const server = new McpServer(
-    { name: 'missive-mcp', version: '1.0.0' },
-    { instructions }
-  );
-
-  registerReferenceTools(server, resolveClient);
-  registerConversationTools(server, resolveClient);
-  registerMessageTools(server, resolveClient);
-  registerDraftTools(server, resolveClient);
-  registerAttachmentTools(server, resolveClient);
-  registerContactTools(server, resolveClient);
-  registerManagementTools(server, resolveClient);
-
-  return server;
-}
-
 // --- Express App ---
 
 const app = express();
+
+// Cloud Run puts one proxy in front of us. Without this, the auth router's rate limits count
+// every user as the same IP address and lock everyone out together.
+app.set('trust proxy', 1);
 
 // CORS
 app.use(cors());
 
 // Auth router — handles /.well-known/*, /authorize, /token, /register
 app.use(mcpAuthRouter({ provider, issuerUrl }));
+
+/** The form can be opened directly, so it must not trust a redirect_uri from its URL. */
+function isRegisteredRedirect(clientId: string, redirectUri: string): boolean {
+  const registered = getClient(clientId)?.redirect_uris ?? [];
+  return registered.some((uri) => redirectUriMatches(redirectUri, uri));
+}
 
 // --- Authorize form page ---
 
@@ -102,6 +82,10 @@ app.get('/authorize-form', (req, res) => {
 
   if (!client_id || !redirect_uri || !code_challenge) {
     res.status(400).send('Missing required parameters');
+    return;
+  }
+  if (!isRegisteredRedirect(client_id, redirect_uri)) {
+    res.status(400).send('Unknown client or redirect address');
     return;
   }
 
@@ -126,6 +110,11 @@ app.post('/authorize-submit', express.urlencoded({ extended: false }), async (re
       state,
       error: 'Missing required fields',
     }));
+    return;
+  }
+
+  if (!isRegisteredRedirect(client_id, redirect_uri)) {
+    res.status(400).send('Unknown client or redirect address');
     return;
   }
 
@@ -167,11 +156,14 @@ app.post('/authorize-submit', express.urlencoded({ extended: false }), async (re
 
 // --- MCP endpoints (protected by bearer auth) ---
 
-const bearerAuth = requireBearerAuth({ verifier: provider });
+const bearerAuth = requireBearerAuth({
+  verifier: provider,
+  resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(issuerUrl),
+});
 
 // Stateless: one transport per request
 app.post('/mcp', bearerAuth, async (req, res) => {
-  const server = createMcpServer();
+  const server = createMcpServer(resolveClient);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 
   // Attach auth info to the request for the transport
@@ -183,20 +175,13 @@ app.post('/mcp', bearerAuth, async (req, res) => {
   await server.close();
 });
 
-app.get('/mcp', bearerAuth, async (req, res) => {
-  const server = createMcpServer();
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-
-  (req as unknown as { auth?: AuthInfo }).auth = req.auth;
-
-  await server.connect(transport);
-  await transport.handleRequest(req, res);
-  await transport.close();
-  await server.close();
-});
-
-app.delete('/mcp', bearerAuth, async (_req, res) => {
-  res.status(405).json({ error: 'Session termination not supported in stateless mode' });
+// Stateless: there is no session to stream events for, and none to end.
+app.all('/mcp', bearerAuth, (_req, res) => {
+  res.set('Allow', 'POST').status(405).json({
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'Method not allowed' },
+    id: null,
+  });
 });
 
 // --- Start ---

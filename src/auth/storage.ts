@@ -1,58 +1,77 @@
 /**
- * File-based storage for OAuth data: clients, authorization codes, tokens, and encrypted user PATs.
+ * Storage for OAuth data, safe with several server instances sharing one DATA_DIR.
  *
- * Data is stored as JSON files in a configurable directory (DATA_DIR env, default ./data).
- * Writes are atomic (write-to-temp-then-rename). Expired codes/tokens are cleaned periodically.
+ * - Access and refresh tokens are not stored. They are sealed (AES-256-GCM) values that carry
+ *   their own user, client and expiry, so any instance can verify a token another one issued.
+ * - Clients, users (encrypted PATs) and authorization codes are one file per record. Instances
+ *   therefore never overwrite each other's data, and a record missing from memory is read from disk.
+ * - clients.json, users.json and tokens.json are the old single-file format. They are only read,
+ *   so sign-ins made before the change keep working.
+ *
+ * Tokens cannot be revoked one by one. To cut a user off, revoke their API token in Missive or
+ * delete their record (users/<id>.json, and their entry in users.json if there is one) and restart.
  */
 
-import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'fs';
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'fs';
 import { join } from 'path';
 import { randomBytes, createCipheriv, createDecipheriv, createHash } from 'crypto';
 import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 
 const DATA_DIR = process.env.DATA_DIR || './data';
 
-// TTLs
 const CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-const CLEANUP_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
 
-// Encryption
+export const ACCESS_TOKEN_TTL_SECONDS = ACCESS_TOKEN_TTL_MS / 1000;
+
+// --- Encryption ---
+
 function getEncryptionKey(): Buffer {
   const key = process.env.ENCRYPTION_KEY;
   if (!key) throw new Error('ENCRYPTION_KEY environment variable is required');
   return Buffer.from(key, 'hex');
 }
 
-export interface EncryptedValue {
+interface EncryptedValue {
   iv: string;
   encrypted: string;
   tag: string;
 }
 
-export function encrypt(plaintext: string): EncryptedValue {
-  const key = getEncryptionKey();
+function encrypt(plaintext: string, purpose?: string): EncryptedValue {
   const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const cipher = createCipheriv('aes-256-gcm', getEncryptionKey(), iv);
+  if (purpose) cipher.setAAD(Buffer.from(purpose));
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
   return {
     iv: iv.toString('base64url'),
     encrypted: encrypted.toString('base64url'),
-    tag: tag.toString('base64url'),
+    tag: cipher.getAuthTag().toString('base64url'),
   };
 }
 
-export function decrypt(value: EncryptedValue): string {
-  const key = getEncryptionKey();
+function decrypt(value: EncryptedValue, purpose?: string): string {
   const decipher = createDecipheriv(
     'aes-256-gcm',
-    key,
-    Buffer.from(value.iv, 'base64url')
+    getEncryptionKey(),
+    Buffer.from(value.iv, 'base64url'),
+    { authTagLength: 16 }
   );
+  if (purpose) decipher.setAAD(Buffer.from(purpose));
   decipher.setAuthTag(Buffer.from(value.tag, 'base64url'));
-  return decipher.update(Buffer.from(value.encrypted, 'base64url')) + decipher.final('utf8');
+  return Buffer.concat([
+    decipher.update(Buffer.from(value.encrypted, 'base64url')),
+    decipher.final(),
+  ]).toString('utf8');
 }
 
 /** Hash a PAT to derive a stable userId */
@@ -60,7 +79,75 @@ export function hashPat(pat: string): string {
   return createHash('sha256').update(pat).digest('hex').slice(0, 16);
 }
 
-// --- Storage types ---
+// --- Files ---
+
+function readJson<T>(...path: string[]): T | undefined {
+  let raw: string;
+  try {
+    raw = readFileSync(join(DATA_DIR, ...path), 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  return JSON.parse(raw) as T;
+}
+
+function writeRecord(kind: string, id: string, data: unknown): void {
+  mkdirSync(join(DATA_DIR, kind), { recursive: true });
+  const target = join(DATA_DIR, kind, `${id}.json`);
+  const tmp = `${target}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data));
+  renameSync(tmp, target);
+}
+
+/** Ids reach us from the network and become file names: accept only the hex ids we generate. */
+const isRecordId = (id: string) => /^[a-f0-9]{16,64}$/.test(id);
+
+/** One record: memory, then its own file, then the old combined file. Records never change. */
+function readRecord<T>(kind: string, id: string, memory: Map<string, T>): T | undefined {
+  if (!isRecordId(id)) return undefined;
+  let record = memory.get(id);
+  if (!record) {
+    record = readJson<T>(kind, `${id}.json`) ?? readJson<Record<string, T>>(`${kind}.json`)?.[id];
+    if (record) memory.set(id, record);
+  }
+  return record;
+}
+
+// --- Clients ---
+
+const clients = new Map<string, OAuthClientInformationFull>();
+
+export function getClient(clientId: string): OAuthClientInformationFull | undefined {
+  return readRecord('clients', clientId, clients);
+}
+
+export function registerClient(client: OAuthClientInformationFull): void {
+  writeRecord('clients', client.client_id, client);
+  clients.set(client.client_id, client);
+}
+
+// --- Users (encrypted PATs) ---
+
+interface StoredUser {
+  userId: string;
+  encryptedPat: EncryptedValue;
+}
+
+const users = new Map<string, StoredUser>();
+
+export function storeUser(userId: string, pat: string): void {
+  const user = { userId, encryptedPat: encrypt(pat) };
+  writeRecord('users', userId, user);
+  users.set(userId, user);
+}
+
+export function getUserPat(userId: string): string | undefined {
+  const user = readRecord('users', userId, users);
+  return user && decrypt(user.encryptedPat);
+}
+
+// --- Authorization codes ---
 
 export interface StoredCode {
   clientId: string;
@@ -70,7 +157,87 @@ export interface StoredCode {
   expiresAt: number;
 }
 
-export interface StoredToken {
+const codeId = (code: string) => createHash('sha256').update(code).digest('hex');
+
+export function storeCode(code: string, data: Omit<StoredCode, 'expiresAt'>): void {
+  removeExpiredCodes();
+  writeRecord('codes', codeId(code), { ...data, expiresAt: Date.now() + CODE_TTL_MS });
+}
+
+export function getCode(code: string): StoredCode | undefined {
+  const stored = readJson<StoredCode>('codes', `${codeId(code)}.json`);
+  return stored && Date.now() <= stored.expiresAt ? stored : undefined;
+}
+
+/** Use up a code. False when it was already used, possibly on another instance. */
+export function consumeCode(code: string): boolean {
+  try {
+    unlinkSync(join(DATA_DIR, 'codes', `${codeId(code)}.json`));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function removeExpiredCodes(): void {
+  const dir = join(DATA_DIR, 'codes');
+  try {
+    for (const name of readdirSync(dir)) {
+      const file = join(dir, name);
+      if (Date.now() - statSync(file).mtimeMs > CODE_TTL_MS) unlinkSync(file);
+    }
+  } catch {
+    // Best effort: another instance may be cleaning up too, and expiry is checked on read.
+  }
+}
+
+// --- Tokens ---
+
+type TokenKind = 'access' | 'refresh';
+
+export interface TokenClaims {
+  clientId: string;
+  userId: string;
+  scopes: string[];
+  expiresAt: number;
+}
+
+function sealToken(kind: TokenKind, claims: TokenClaims): string {
+  const { iv, encrypted, tag } = encrypt(JSON.stringify(claims), `${kind}-token`);
+  return `${iv}.${encrypted}.${tag}`;
+}
+
+export function issueTokens(data: Omit<TokenClaims, 'expiresAt'>): {
+  accessToken: string;
+  refreshToken: string;
+} {
+  const { clientId, userId, scopes } = data;
+  const now = Date.now();
+  return {
+    accessToken: sealToken('access', { clientId, userId, scopes, expiresAt: now + ACCESS_TOKEN_TTL_MS }),
+    refreshToken: sealToken('refresh', { clientId, userId, scopes, expiresAt: now + REFRESH_TOKEN_TTL_MS }),
+  };
+}
+
+/** The claims of a valid, unexpired token; undefined for anything else. */
+export function openToken(kind: TokenKind, token: string): TokenClaims | undefined {
+  const parts = token.split('.');
+  const claims =
+    parts.length === 3 ? unsealToken(kind, parts[0], parts[1], parts[2]) : findLegacyToken(kind, token);
+  return claims && Date.now() <= claims.expiresAt ? claims : undefined;
+}
+
+function unsealToken(kind: TokenKind, iv: string, encrypted: string, tag: string): TokenClaims | undefined {
+  try {
+    return JSON.parse(decrypt({ iv, encrypted, tag }, `${kind}-token`)) as TokenClaims;
+  } catch {
+    return undefined; // Forged, damaged, of the other kind, or sealed with another key.
+  }
+}
+
+/** Tokens issued before tokens were sealed. Removable 30 days after that release. */
+interface LegacyToken {
   accessToken: string;
   refreshToken: string;
   clientId: string;
@@ -80,169 +247,16 @@ export interface StoredToken {
   refreshExpiresAt: number;
 }
 
-export interface StoredUser {
-  userId: string;
-  encryptedPat: EncryptedValue;
-}
-
-// --- File I/O helpers ---
-
-function ensureDir(): void {
-  mkdirSync(DATA_DIR, { recursive: true });
-}
-
-function filePath(name: string): string {
-  return join(DATA_DIR, name);
-}
-
-function readJson<T>(name: string, fallback: T): T {
-  try {
-    return JSON.parse(readFileSync(filePath(name), 'utf-8'));
-  } catch {
-    return fallback;
-  }
-}
-
-function writeJson(name: string, data: unknown): void {
-  ensureDir();
-  const target = filePath(name);
-  const tmp = target + '.tmp';
-  writeFileSync(tmp, JSON.stringify(data, null, 2));
-  renameSync(tmp, target);
-}
-
-// --- In-memory stores loaded from disk ---
-
-let clients: Record<string, OAuthClientInformationFull> = {};
-let codes: Record<string, StoredCode> = {};
-let tokens: Record<string, StoredToken> = {}; // keyed by accessToken
-let refreshTokenIndex: Record<string, string> = {}; // refreshToken -> accessToken
-let users: Record<string, StoredUser> = {}; // keyed by userId
-
-function loadAll(): void {
-  ensureDir();
-  clients = readJson('clients.json', {});
-  codes = readJson('codes.json', {});
-  tokens = readJson('tokens.json', {});
-  users = readJson('users.json', {});
-  // Rebuild refresh token index
-  refreshTokenIndex = {};
-  for (const [accessToken, token] of Object.entries(tokens)) {
-    refreshTokenIndex[token.refreshToken] = accessToken;
-  }
-}
-
-// Load on import
-loadAll();
-
-// --- Clients ---
-
-export function getClient(clientId: string): OAuthClientInformationFull | undefined {
-  return clients[clientId];
-}
-
-export function registerClient(client: OAuthClientInformationFull): void {
-  clients[client.client_id] = client;
-  writeJson('clients.json', clients);
-}
-
-// --- Authorization Codes ---
-
-export function storeCode(code: string, data: Omit<StoredCode, 'expiresAt'>): void {
-  codes[code] = { ...data, expiresAt: Date.now() + CODE_TTL_MS };
-  writeJson('codes.json', codes);
-}
-
-export function getCode(code: string): StoredCode | undefined {
-  const stored = codes[code];
-  if (!stored) return undefined;
-  if (Date.now() > stored.expiresAt) {
-    delete codes[code];
-    writeJson('codes.json', codes);
-    return undefined;
-  }
-  return stored;
-}
-
-export function deleteCode(code: string): void {
-  delete codes[code];
-  writeJson('codes.json', codes);
-}
-
-// --- Tokens ---
-
-export function storeToken(data: Omit<StoredToken, 'accessExpiresAt' | 'refreshExpiresAt'>): StoredToken {
-  const token: StoredToken = {
-    ...data,
-    accessExpiresAt: Date.now() + ACCESS_TOKEN_TTL_MS,
-    refreshExpiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
-  };
-  tokens[token.accessToken] = token;
-  refreshTokenIndex[token.refreshToken] = token.accessToken;
-  writeJson('tokens.json', tokens);
-  return token;
-}
-
-export function getTokenByAccess(accessToken: string): StoredToken | undefined {
-  return tokens[accessToken];
-}
-
-export function getTokenByRefresh(refreshToken: string): StoredToken | undefined {
-  const accessToken = refreshTokenIndex[refreshToken];
-  if (!accessToken) return undefined;
-  return tokens[accessToken];
-}
-
-export function deleteToken(accessToken: string): void {
-  const token = tokens[accessToken];
-  if (token) {
-    delete refreshTokenIndex[token.refreshToken];
-  }
-  delete tokens[accessToken];
-  writeJson('tokens.json', tokens);
-}
-
-// --- Users (encrypted PATs) ---
-
-export function storeUser(userId: string, pat: string): void {
-  users[userId] = { userId, encryptedPat: encrypt(pat) };
-  writeJson('users.json', users);
-}
-
-export function getUserPat(userId: string): string | undefined {
-  const user = users[userId];
-  if (!user) return undefined;
-  return decrypt(user.encryptedPat);
-}
-
-// --- Cleanup ---
-
-function cleanup(): void {
-  const now = Date.now();
-  let codesChanged = false;
-  let tokensChanged = false;
-
-  for (const [code, stored] of Object.entries(codes)) {
-    if (now > stored.expiresAt) {
-      delete codes[code];
-      codesChanged = true;
+function findLegacyToken(kind: TokenKind, token: string): TokenClaims | undefined {
+  const stored = Object.values(readJson<Record<string, LegacyToken>>('tokens.json') ?? {}).find(
+    (t) => (kind === 'access' ? t.accessToken : t.refreshToken) === token
+  );
+  return (
+    stored && {
+      clientId: stored.clientId,
+      userId: stored.userId,
+      scopes: stored.scopes,
+      expiresAt: kind === 'access' ? stored.accessExpiresAt : stored.refreshExpiresAt,
     }
-  }
-
-  for (const [accessToken, stored] of Object.entries(tokens)) {
-    if (now > stored.refreshExpiresAt) {
-      delete refreshTokenIndex[stored.refreshToken];
-      delete tokens[accessToken];
-      tokensChanged = true;
-    }
-  }
-
-  if (codesChanged) writeJson('codes.json', codes);
-  if (tokensChanged) writeJson('tokens.json', tokens);
+  );
 }
-
-setInterval(cleanup, CLEANUP_INTERVAL_MS).unref();
-
-// --- Constants re-exported for token generation ---
-
-export const ACCESS_TOKEN_TTL_SECONDS = ACCESS_TOKEN_TTL_MS / 1000;

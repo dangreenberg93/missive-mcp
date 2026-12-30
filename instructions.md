@@ -2,7 +2,7 @@ Missive is a shared inbox and team collaboration tool for email.
 
 ## Safety (non-negotiable)
 
-This MCP is **read + draft only**. There is no send tool. Never attempt to deliver email via the API.
+This MCP can read, draft, add internal notes, and update conversations, tasks and contacts. There is **no send tool**. Never attempt to deliver email via the API.
 
 - Use `reply_to_conversation` or `create_draft` to compose drafts only
 - A human must review and send from the Missive app
@@ -21,7 +21,14 @@ Use `get_conversation_timeline` to fetch all three types interleaved chronologic
 
 Use **`reply_to_conversation`** for thread replies. It sets recipients, subject, quoting, and conversation linkage automatically.
 
-Use `create_draft` only for **new** outbound messages (no existing conversation).
+Use `create_draft` only for **new** outbound messages. It always starts a new conversation, even with a matching subject.
+
+Both read the draft back. If `verified` is false, read `problems`, delete the bad draft with `delete_draft`, and try again. If a draft call fails or times out, check `list_drafts` before retrying.
+
+## Notes, state and tasks
+
+- `create_post` adds an internal note. `update_conversation` closes, assigns, labels or moves without a note.
+- Both are visible to the whole team: use them only when the user asks.
 
 ## Organization
 
@@ -36,6 +43,6 @@ Use `list_organizations` to determine which org context applies before drafting.
 
 If Claude also has the **Voyager MCP** connector enabled, see the Voyager-specific section in these instructions for order ↔ email playbooks (`voyager_find_order` → `voyager_get_order` → `reply_to_conversation`). Voyager holds order truth; Missive holds thread truth.
 
-## HTML formatting
+## Formatting
 
-Use `<br><br>` between paragraphs in draft bodies. Do not wrap content in `<p>`, `<div>`, or style blocks — Missive strips these and renders without spacing.
+Draft bodies can be HTML or plain text; line breaks and paragraphs are kept. Write only your own message: the quoted history is added for you. With `add_default_signature: true`, do not type a signature block.

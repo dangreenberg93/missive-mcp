@@ -6,29 +6,14 @@
  * and issue OAuth tokens that map back to the stored PAT.
  */
 
-import { randomBytes, timingSafeEqual, createHash } from 'crypto';
+import { randomBytes } from 'crypto';
 import type { Response } from 'express';
 import type { OAuthServerProvider, AuthorizationParams } from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
 import type { OAuthClientInformationFull, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import { InvalidGrantError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import * as storage from './storage.js';
-
-function generateToken(): string {
-  return randomBytes(32).toString('base64url');
-}
-
-/**
- * Validate PKCE: SHA256(code_verifier) base64url-encoded must match stored code_challenge
- */
-function validatePkce(codeVerifier: string, codeChallenge: string): boolean {
-  const computed = createHash('sha256').update(codeVerifier).digest('base64url');
-  try {
-    return timingSafeEqual(Buffer.from(computed), Buffer.from(codeChallenge));
-  } catch {
-    return false;
-  }
-}
 
 // --- Clients Store ---
 
@@ -78,123 +63,94 @@ export class MissiveOAuthProvider implements OAuthServerProvider {
   }
 
   /**
-   * Return the stored code challenge for PKCE validation.
+   * Return the stored code challenge for PKCE validation (done by the SDK's token handler).
    */
   async challengeForAuthorizationCode(
-    _client: OAuthClientInformationFull,
+    client: OAuthClientInformationFull,
     authorizationCode: string
   ): Promise<string> {
-    const code = storage.getCode(authorizationCode);
-    if (!code) throw new Error('Invalid or expired authorization code');
-    return code.codeChallenge;
+    return this.findCode(client, authorizationCode).codeChallenge;
   }
 
   /**
-   * Exchange authorization code for tokens. Validates PKCE, generates access+refresh tokens.
+   * Exchange authorization code for tokens.
    */
   async exchangeAuthorizationCode(
     client: OAuthClientInformationFull,
     authorizationCode: string,
-    codeVerifier?: string,
-    _redirectUri?: string,
+    _codeVerifier?: string,
+    redirectUri?: string
   ): Promise<OAuthTokens> {
-    const code = storage.getCode(authorizationCode);
-    if (!code) throw new Error('Invalid or expired authorization code');
-    if (code.clientId !== client.client_id) throw new Error('Client mismatch');
+    const code = this.findCode(client, authorizationCode);
+    if (redirectUri !== undefined && redirectUri !== code.redirectUri) {
+      throw new InvalidGrantError('redirect_uri does not match the authorization request');
+    }
+    if (!storage.consumeCode(authorizationCode)) {
+      throw new InvalidGrantError('Authorization code was already used');
+    }
+    return this.issue(client.client_id, code.userId, []);
+  }
 
-    // PKCE validation
-    if (codeVerifier) {
-      if (!validatePkce(codeVerifier, code.codeChallenge)) {
-        throw new Error('PKCE validation failed');
-      }
+  /**
+   * Exchange refresh token for new tokens. The old refresh token stays valid until it expires,
+   * so parallel refreshes by one client (Claude does this) all succeed.
+   */
+  async exchangeRefreshToken(
+    client: OAuthClientInformationFull,
+    refreshToken: string
+  ): Promise<OAuthTokens> {
+    const claims = storage.openToken('refresh', refreshToken);
+    if (!claims || claims.clientId !== client.client_id) {
+      throw new InvalidGrantError('Invalid or expired refresh token');
+    }
+    if (!storage.getUserPat(claims.userId)) {
+      throw new InvalidGrantError('Missive API token is no longer stored: sign in again');
+    }
+    return this.issue(claims.clientId, claims.userId, claims.scopes);
+  }
+
+  /**
+   * Verify an access token and return AuthInfo with the Missive PAT in extra.
+   *
+   * Must throw InvalidTokenError for a bad token: the SDK answers 401 for that, which makes the
+   * client refresh, and 500 for any other error, which leaves the client stuck.
+   */
+  async verifyAccessToken(token: string): Promise<AuthInfo> {
+    const claims = storage.openToken('access', token);
+    if (!claims) throw new InvalidTokenError('Invalid or expired access token');
+
+    const missiveToken = storage.getUserPat(claims.userId);
+    if (!missiveToken) {
+      throw new InvalidTokenError('Missive API token is no longer stored: sign in again');
     }
 
-    // Generate tokens
-    const accessToken = generateToken();
-    const refreshToken = generateToken();
+    return {
+      token,
+      clientId: claims.clientId,
+      scopes: claims.scopes,
+      expiresAt: Math.floor(claims.expiresAt / 1000),
+      extra: {
+        missiveToken,
+        userId: claims.userId,
+      },
+    };
+  }
 
-    storage.storeToken({
-      accessToken,
-      refreshToken,
-      clientId: client.client_id,
-      userId: code.userId,
-      scopes: [],
-    });
+  private findCode(client: OAuthClientInformationFull, authorizationCode: string): storage.StoredCode {
+    const code = storage.getCode(authorizationCode);
+    if (!code || code.clientId !== client.client_id) {
+      throw new InvalidGrantError('Invalid or expired authorization code');
+    }
+    return code;
+  }
 
-    // Consume the code
-    storage.deleteCode(authorizationCode);
-
+  private issue(clientId: string, userId: string, scopes: string[]): OAuthTokens {
+    const { accessToken, refreshToken } = storage.issueTokens({ clientId, userId, scopes });
     return {
       access_token: accessToken,
       token_type: 'bearer',
       expires_in: storage.ACCESS_TOKEN_TTL_SECONDS,
       refresh_token: refreshToken,
-    };
-  }
-
-  /**
-   * Exchange refresh token for a new access token.
-   */
-  async exchangeRefreshToken(
-    client: OAuthClientInformationFull,
-    refreshToken: string,
-  ): Promise<OAuthTokens> {
-    const existing = storage.getTokenByRefresh(refreshToken);
-    if (!existing) throw new Error('Invalid refresh token');
-    if (existing.clientId !== client.client_id) throw new Error('Client mismatch');
-
-    // Check refresh token expiry
-    if (Date.now() > existing.refreshExpiresAt) {
-      storage.deleteToken(existing.accessToken);
-      throw new Error('Refresh token expired');
-    }
-
-    // Delete old token
-    storage.deleteToken(existing.accessToken);
-
-    // Issue new tokens
-    const newAccessToken = generateToken();
-    const newRefreshToken = generateToken();
-
-    storage.storeToken({
-      accessToken: newAccessToken,
-      refreshToken: newRefreshToken,
-      clientId: client.client_id,
-      userId: existing.userId,
-      scopes: existing.scopes,
-    });
-
-    return {
-      access_token: newAccessToken,
-      token_type: 'bearer',
-      expires_in: storage.ACCESS_TOKEN_TTL_SECONDS,
-      refresh_token: newRefreshToken,
-    };
-  }
-
-  /**
-   * Verify an access token and return AuthInfo with the Missive PAT in extra.
-   */
-  async verifyAccessToken(token: string): Promise<AuthInfo> {
-    const stored = storage.getTokenByAccess(token);
-    if (!stored) throw new Error('Invalid access token');
-    if (Date.now() > stored.accessExpiresAt) {
-      storage.deleteToken(stored.accessToken);
-      throw new Error('Access token expired');
-    }
-
-    const missiveToken = storage.getUserPat(stored.userId);
-    if (!missiveToken) throw new Error('User PAT not found');
-
-    return {
-      token,
-      clientId: stored.clientId,
-      scopes: stored.scopes,
-      expiresAt: Math.floor(stored.accessExpiresAt / 1000),
-      extra: {
-        missiveToken,
-        userId: stored.userId,
-      },
     };
   }
 }

@@ -16,17 +16,23 @@ Single-user project — never worry about backwards compatibility.
 npm run build    # Compile TypeScript to dist/
 npm run dev      # Watch mode for development
 npm start        # Run stdio server (requires MISSIVE_API_TOKEN env var)
+npm test         # Build and run the tests
 npm run remote   # Run HTTP server (requires ENCRYPTION_KEY, BASE_URL env vars)
 ```
 
-No test suite.
+Run `npm test` before pushing. `test/fake-missive.mjs` imitates the real API: when Missive behaves in a way it does not, add that there first.
+
+Deploy with `scripts/deploy-cloud-run.sh` from a clean, pushed checkout, so that the live service always matches git.
 
 ## Architecture
 
 ### Entry Points
 
-- `src/index.ts` — stdio mode: validates token, loads instructions.md, registers tools, connects via stdio transport
+- `src/index.ts` — stdio mode: validates token, connects via stdio transport
 - `src/server.ts` — remote mode: Express server with OAuth, StreamableHTTPServerTransport
+
+- `src/mcp-server.ts` — builds the server for both modes; adds annotations and strict input schemas to every tool
+- `src/tool-catalog.ts` — read / write / destructive for every tool. A new tool must be added here
 
 ### API Client
 
@@ -39,16 +45,27 @@ No test suite.
 Each tool file exports `registerXxxTools(server: McpServer, getClient: ClientResolver)`. The `ClientResolver` type (`src/types/tools.ts`) resolves a `MissiveClient` from the request's `authInfo.extra.missiveToken`. Tool callbacks receive `(params, extra)` where `extra` contains `authInfo`.
 
 - `reference.ts` — organizations, teams, users, contact books, labels (with per-user TTL caching)
-- `conversations.ts` — list/get conversations
-- `messages.ts` — `get_message` and `get_conversation_timeline` (unified view of messages/posts/comments)
-- `drafts.ts` — create/send/delete drafts with per-user rate limiting (10/min, 100/hr)
+- `conversations.ts` — list/get conversations, team inbox stats
+- `messages.ts` — `get_message` and `get_conversation_timeline` (unified view of messages/posts/comments, plus pending drafts)
+- `drafts.ts` — reply/create/list/delete drafts. There is no send tool, on purpose
+- `attachments.ts` — list and download attachments
 - `contacts.ts` — CRUD for contacts
-- `management.ts` — `create_post` for closing, labeling, assigning conversations
+- `management.ts` — `create_post` (internal note) and `update_conversation` (silent state changes)
+- `tasks.ts` — list/create/update tasks
+
+### Missive API behavior to remember
+
+- Lists inside a conversation (messages, posts, comments, drafts) reject a `limit` above 10 or below 2. `/conversations` takes 2 to 50.
+- A draft joins a thread only through `conversation` (or `references`). Subject and recipients are never matched.
+- `GET /conversations/:id/messages` leaves out drafts; `GET /messages/:id` returns a draft with its body.
+- Draft HTML is sanitized silently: unknown tags like `<PO number>` vanish and an unclosed tag drops the rest. `src/draft-body.ts` escapes these, and every draft is read back.
+- `quote_previous_message` quotes only the latest message.
+- `notification` is required on posts.
 
 ### Auth (`src/auth/`)
 
-- `provider.ts` — `OAuthServerProvider` implementation. Our server IS the OAuth authorization server.
-- `storage.ts` — file-based JSON storage for OAuth clients, codes, tokens, and AES-256-GCM encrypted PATs
+- `provider.ts` — `OAuthServerProvider` implementation. Our server IS the OAuth authorization server. Throw the SDK's OAuth errors: a plain `Error` becomes a 500, and the client never refreshes
+- `storage.ts` — sealed (stateless) tokens; one file per OAuth client, code and encrypted PAT, so several instances can run
 - `authorize-page.ts` — HTML form where users paste their Missive PAT
 
 ### Other

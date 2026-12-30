@@ -215,7 +215,7 @@ Missing items will be deleted.`,
     async ({ contact_id, ...updates }, extra) => {
       const data = await getClient(extra).patch<ContactResponse>(
         `/contacts/${contact_id}`,
-        updates
+        { contacts: [{ id: contact_id, ...updates }] }
       );
 
       return {

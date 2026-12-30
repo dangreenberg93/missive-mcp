@@ -73,59 +73,45 @@ Point MCP clients at `{BASE_URL}/mcp`. The server handles OAuth automatically:
 4. Server validates the token, encrypts and stores it, issues OAuth tokens
 5. Client uses bearer tokens to call `/mcp`
 
-PATs are encrypted at rest with AES-256-GCM. OAuth tokens expire after 1 hour (refresh tokens last 30 days).
+PATs are encrypted at rest with AES-256-GCM. Access tokens expire after 1 hour, refresh tokens after 30 days. Tokens are sealed values that any instance can check, so several instances can share one `DATA_DIR`. A token cannot be revoked on its own: revoke the user's API token in Missive instead.
 
 ## Tools
 
-### Reference Data
+Every tool is marked read-only or write (`src/tool-catalog.ts`), so Claude lists them in two groups with separate Allow / Ask settings. Nothing here can send an email. Unknown arguments are rejected.
 
-| Tool | Description |
-|------|-------------|
-| `list_organizations` | List organizations you belong to |
-| `list_teams` | List teams (for assignments) |
-| `list_users` | List users (for assignments) |
-| `list_contact_books` | List contact books (required before creating contacts) |
-| `list_shared_labels` | List labels (for filtering and tagging) |
-
-### Conversations
+### Read-only
 
 | Tool | Description |
 |------|-------------|
 | `list_conversations` | List conversations with filters (inbox, assigned, closed, team, label, email, domain) |
 | `get_conversation` | Get a single conversation by ID |
+| `get_conversation_timeline` | Messages, notes and comments in order, plus any unsent drafts |
+| `get_message` | Full message content |
+| `get_team_inbox_stats` | Unassigned queue, workload and exceptions for a team |
+| `list_message_attachments`, `download_attachment` | Attachment details and file content |
+| `list_drafts` | Unsent drafts in a conversation, with their text |
+| `list_tasks` | Tasks by assignee, team, state, due date or conversation |
+| `list_responses` | Saved responses (templates) |
+| `list_contacts`, `get_contact` | Contacts |
+| `list_organizations`, `list_teams`, `list_users`, `list_contact_books`, `list_shared_labels` | IDs for the other tools |
 
-### Messages
-
-| Tool | Description |
-|------|-------------|
-| `get_conversation_timeline` | Get all messages, posts, and comments as a unified chronological timeline |
-| `get_message` | Get full message content (with body truncation options) |
-| `list_message_attachments` | List attachment metadata on a message |
-| `download_attachment` | Download attachment bytes as base64 (for Voyager upload, etc.) |
-
-### Drafts (draft-only — no send)
-
-| Tool | Description |
-|------|-------------|
-| `reply_to_conversation` | **Preferred for thread replies** — auto-sets recipients, subject, quoting |
-| `list_drafts` | List drafts in a conversation |
-| `create_draft` | Create a draft for a new outbound message |
-| `delete_draft` | Delete an unsent draft |
-
-### Contacts
+### Write
 
 | Tool | Description |
 |------|-------------|
-| `list_contacts` | List contacts in a book (with search) |
-| `get_contact` | Get a single contact |
-| `create_contact` | Create a new contact |
-| `update_contact` | Update an existing contact |
+| `reply_to_conversation` | Draft a reply inside a conversation (not sent) |
+| `create_draft` | Draft a new email in a new conversation (not sent) |
+| `create_post` | Add an internal note |
+| `create_task` | Create a task |
+| `create_contact` | Create a contact |
+| `update_conversation` * | Close, reopen, assign, label, move or rename, without leaving a note |
+| `update_task` * | Change or complete a task |
+| `update_contact` * | Change a contact |
+| `delete_draft` * | Delete an unsent draft |
 
-### Management
+\* Changes or removes something that exists (`destructiveHint`).
 
-| Tool | Description |
-|------|-------------|
-| `create_post` | Add a post to a conversation; close, label, assign, or move to team |
+Both draft tools read the draft back and compare it with what was sent, because Missive answers "created" even when it drops part of the body. `verified: false` comes with a list of problems.
 
 ## Examples
 
@@ -137,8 +123,8 @@ Use list_conversations with inbox=true to see recent conversations.
 ### Reply to an email
 ```
 1. Use list_conversations to find the conversation
-2. Use get_conversation_timeline to see the full thread (messages + team activity)
-3. Use reply_to_conversation with the conversation ID — draft only, human sends from Missive
+2. Use get_conversation_timeline to see the full thread
+3. Use reply_to_conversation to draft the reply, then send it from Missive
 ```
 
 ### Search for emails from a domain
@@ -149,15 +135,8 @@ Use list_conversations with domain="example.com"
 ### Assign a conversation
 ```
 1. Use list_users to find the user ID
-2. Use list_organizations to get the org ID
-3. Use create_post with add_assignees=[user_id]
+2. Use update_conversation with add_assignees=[user_id]
 ```
-
-### HTML formatting in drafts
-When composing HTML email bodies with `reply_to_conversation` or `create_draft`, use `<br><br>` between paragraphs. Do not wrap content in `<p>`, `<div>`, or style blocks — Missive strips these and renders the content without spacing.
-
-### Outbound message bodies
-`get_message` uses `GET /messages/{id}` for full bodies. Outbound messages sent via the API may return 404 on that endpoint — pass `conversation_id` to fall back to the timeline entry (preview only).
 
 ## Org-specific instructions
 
@@ -171,7 +150,11 @@ Set `MCP_INSTRUCTIONS_PROFILE=all` (default), `pbd`, `voyager`, or `base`.
 
 ## Rate Limits
 
-- Missive API rate limits are undocumented; the client handles 429 responses
+Missive allows 5 concurrent requests, 300 per minute and 900 per 15 minutes per user. The client runs at most 4 at a time and retries a 429 after the wait Missive asks for (up to 10 seconds).
+
+## Tests
+
+`npm test` builds and runs everything against a fake Missive API.
 
 ## Security
 
