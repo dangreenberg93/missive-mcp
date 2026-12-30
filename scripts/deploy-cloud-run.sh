@@ -78,7 +78,7 @@ gcloud run deploy "$SERVICE_NAME" \
   --memory=512Mi \
   --cpu=1 \
   --min-instances=1 \
-  --max-instances=3 \
+  --max-instances=1 \
   --set-env-vars="DATA_DIR=/data,BASE_URL=${CURRENT_URL:-https://placeholder.run.app},MCP_INSTRUCTIONS_PROFILE=all" \
   --set-secrets="ENCRYPTION_KEY=${SECRET_NAME}:latest" \
   --add-volume="name=data,type=cloud-storage,bucket=${DATA_BUCKET}" \

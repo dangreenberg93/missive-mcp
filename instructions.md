@@ -18,6 +18,15 @@ A conversation is an email thread containing three types of items:
 
 Use `get_conversation_timeline` to fetch all three types interleaved chronologically, matching how Missive displays them. Treat posts and comments as binding context before drafting.
 
+## Finding a conversation
+
+- `search_conversations` finds words in the text of emails and notes. If `done` is false, call `get_search_results`
+- `find_conversations` looks at subjects, people and labels only, but can cover everything with one contact, domain, team or label. If `complete` is false, say how far back it looked
+
+## If a tool is missing
+
+Search of email text, archive and snooze, rules, calendars and email folders need the user's approval at Missive. If those tools are not listed, tell the user to disconnect and connect the Missive connector again. Do not use another action in their place.
+
 ## Replying
 
 Use **`reply_to_conversation`** for thread replies. It sets recipients, subject, quoting, and conversation linkage automatically.

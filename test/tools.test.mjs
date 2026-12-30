@@ -57,7 +57,7 @@ test('every tool is classified, and labelled read-only or write to match', async
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((t) => t.name).sort(), Object.keys(TOOL_KINDS).sort());
   for (const tool of tools) {
-    const looksReadOnly = /^(get|list|download)_/.test(tool.name);
+    const looksReadOnly = /^(get|list|download|find)_/.test(tool.name);
     assert.equal(tool.annotations.readOnlyHint, looksReadOnly, tool.name);
     assert.ok(tool.title, tool.name);
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
@@ -355,4 +355,26 @@ test('saved responses can be searched', async () => {
   const { call } = await connect();
   const { data } = await call('list_responses', { search: 'refund POLICY' });
   assert.deepEqual(data.map((r) => r.id), ['r1']);
+});
+
+test('search pages through conversations and says how far it got', async () => {
+  const { missive, call } = await connect();
+  missive.conversations = Array.from({ length: 120 }, (_, i) => ({
+    id: `c${i}`,
+    latest_message_subject: i % 40 === 0 ? `PO 77${i} Rates` : 'Other',
+    authors: [{ name: 'Sam', address: 'sam@example.com' }],
+    last_activity_at: 1_800_000_000 - i * 3600,
+  }));
+  const all = (await call('find_conversations', { query: 'rates PO sam' })).data;
+  assert.deepEqual([all.matches.map((m) => m.id), all.complete, all.conversations_searched], [['c0', 'c40', 'c80'], true, 120]);
+
+  // Stopping early leaves a cursor that carries on without skipping anything.
+  const some = (await call('find_conversations', { query: 'po', limit: 2 })).data;
+  assert.deepEqual([some.matches.map((m) => m.id), some.complete], [['c0', 'c40'], false]);
+  const rest = (await call('find_conversations', { query: 'po', until: some.next_until })).data;
+  assert.ok(rest.matches.some((m) => m.id === 'c80') && rest.complete);
+
+  const since = new Date((1_800_000_000 - 30 * 3600) * 1000).toISOString().slice(0, 10);
+  const recent = (await call('find_conversations', { query: 'po', since })).data;
+  assert.deepEqual([recent.matches.map((m) => m.id).includes('c80'), recent.complete], [false, true]);
 });

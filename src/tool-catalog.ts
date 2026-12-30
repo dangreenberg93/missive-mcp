@@ -21,6 +21,7 @@ export const TOOL_KINDS: Record<string, ToolKind> = {
 
   // Conversations and messages
   list_conversations: 'read',
+  find_conversations: 'read',
   get_conversation: 'read',
   get_conversation_timeline: 'read',
   get_message: 'read',
@@ -53,6 +54,10 @@ export const TOOL_KINDS: Record<string, ToolKind> = {
 export function toolAnnotations(name: string, title?: string) {
   const kind = TOOL_KINDS[name];
   if (!kind) throw new Error(`Tool ${name} is missing from src/tool-catalog.ts`);
+  return kindAnnotations(kind, title);
+}
+
+export function kindAnnotations(kind: ToolKind, title?: string) {
   return {
     title,
     readOnlyHint: kind === 'read',

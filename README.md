@@ -70,12 +70,16 @@ Point MCP clients at `{BASE_URL}/mcp`. The server handles OAuth automatically:
 1. Client discovers endpoints via `/.well-known/oauth-authorization-server`
 2. Client registers dynamically via `/register`
 3. User is redirected to a form to paste their Missive API token
-4. Server validates the token, encrypts and stores it, issues OAuth tokens
-5. Client uses bearer tokens to call `/mcp`
+4. Server validates the token, encrypts and stores it
+5. Missive asks the user to approve access for its own MCP server. Declining leaves out only the passed-through tools
+6. Server issues OAuth tokens. Connecting again in the same browser takes one click
+7. Client uses bearer tokens to call `/mcp`
 
-PATs are encrypted at rest with AES-256-GCM. Access tokens expire after 1 hour, refresh tokens after 30 days. Tokens are sealed values that any instance can check, so several instances can share one `DATA_DIR`. A token cannot be revoked on its own: revoke the user's API token in Missive instead.
+PATs are encrypted at rest with AES-256-GCM. Access tokens expire after 1 hour, refresh tokens after 30 days. Tokens are sealed values that any instance can check, so several instances can share one `DATA_DIR`. Run one, though: Missive's refresh tokens may work only once, and two instances could spend the same one. A token cannot be revoked on its own: revoke the user's API token in Missive instead.
 
 ## Tools
+
+Our own tools use the Missive REST API and are listed first. The tools under "From Missive's own server" are passed through.
 
 Every tool is marked read-only or write (`src/tool-catalog.ts`), so Claude lists them in two groups with separate Allow / Ask settings. Only `send_draft` can send an email. Unknown arguments are rejected.
 
@@ -84,6 +88,7 @@ Every tool is marked read-only or write (`src/tool-catalog.ts`), so Claude lists
 | Tool | Description |
 |------|-------------|
 | `list_conversations` | List conversations with filters (inbox, assigned, closed, team, label, email, domain) |
+| `find_conversations` | Find conversations by words in the subject, people or labels. Not the email text |
 | `get_conversation` | Get a single conversation by ID |
 | `get_conversation_timeline` | Messages, notes and comments in order, plus any unsent drafts |
 | `get_message` | Full message content |
@@ -112,6 +117,22 @@ Every tool is marked read-only or write (`src/tool-catalog.ts`), so Claude lists
 | `send_draft` * | **Send** an existing draft, now or at a set time |
 
 \* Changes or removes something that exists, or cannot be undone (`destructiveHint`). Set `send_draft` to Ask in Claude, so that a person approves every email.
+
+### From Missive's own server
+
+The REST API has no search of email text, archive, snooze, rules, calendars or email folders. Missive's MCP server does, so these are passed through to it. They appear once the user has approved access, which is the last step of the same sign-in.
+
+| Tool | Description |
+|------|-------------|
+| `search_conversations`, `get_search_results` | Search the text of emails and notes |
+| `search_responses`, `search_mailboxes`, `list_accounts` | Saved responses by meaning, email folders, sending accounts |
+| `list_calendars`, `get_calendar_events`, `manage_calendar_events` * | Calendars |
+| `search_rules`, `get_rule_options`, `list_ai_integrations`, `manage_rules` * | Rules |
+| `archive_conversation` * | Archive or snooze, for the user only |
+| `change_labels` * | Shared labels and email folders |
+| `create_attachment_upload`, `attach_uploads_to_draft` * | Attach files up to 25 MB |
+
+Its tools that write or send email are left out: ours handle tables and check the recipients. Set `OFFICIAL_MCP=off` to run without it.
 
 The draft tools read the draft back and compare it with what was sent, because Missive answers "created" even when it drops part of the body. `verified: false` comes with a list of problems.
 

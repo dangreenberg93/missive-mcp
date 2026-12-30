@@ -1,12 +1,11 @@
 /** Two server processes sharing one data directory, as on Cloud Run with several instances. */
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { startServer } from './start-server.mjs';
 
 const KEY = randomBytes(32).toString('hex');
 const DATA_DIR = mkdtempSync(join(tmpdir(), 'missive-mcp-'));
@@ -15,26 +14,10 @@ const PAT = 'fake-missive-token-for-tests';
 const children = [];
 let one, two;
 
-const freePort = () =>
-  new Promise((resolve) => {
-    const s = createServer().listen(0, () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
-    });
-  });
-
 async function start() {
-  const port = await freePort();
-  const child = spawn(process.execPath, ['--import', './test/stub-missive.mjs', 'dist/server.js'], {
-    env: { ...process.env, PORT: String(port), BASE_URL: `http://localhost:${port}`, ENCRYPTION_KEY: KEY, DATA_DIR },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  children.push(child);
-  await new Promise((resolve, reject) => {
-    child.stdout.once('data', resolve);
-    child.once('exit', () => reject(new Error('server exited')));
-  });
-  return `http://localhost:${port}`;
+  const server = await startServer({ ENCRYPTION_KEY: KEY, DATA_DIR, OFFICIAL_MCP: 'off' });
+  children.push(server);
+  return server.url;
 }
 
 const form = (url, data) =>
@@ -81,7 +64,7 @@ before(async () => {
   write('tokens.json', { 'old-access': { ...old, accessExpiresAt: later, refreshExpiresAt: later } });
   [one, two] = await Promise.all([start(), start()]);
 });
-after(() => children.forEach((child) => child.kill()));
+after(() => children.forEach((child) => child.stop()));
 
 test('sign-in, calls and refresh work whichever instance answers', async () => {
   const client_id = await register(one);

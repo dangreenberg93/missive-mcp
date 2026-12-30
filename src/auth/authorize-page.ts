@@ -9,12 +9,28 @@ export interface AuthorizeFormParams {
   codeChallenge: string;
   state?: string;
   error?: string;
+  /** Where the client sends people back to, shown so that they can see who is asking. */
+  clientHost: string;
+  /** Signed in here before in this browser: no token to paste again. */
+  knownAs?: string;
 }
 
 export function renderAuthorizeForm(params: AuthorizeFormParams): string {
   const errorHtml = params.error
     ? `<div class="error">${escapeHtml(params.error)}</div>`
     : '';
+
+  const fields = params.knownAs
+    ? `<input type="hidden" name="known" value="1">
+      <button type="submit">Continue as ${escapeHtml(params.knownAs)}</button>
+      <p class="help"><button type="submit" name="switch" value="1" class="link">Use another account</button></p>`
+    : `<label for="pat">Missive API Token</label>
+      <input type="password" id="pat" name="pat" required minlength="20" placeholder="Paste your API token" autocomplete="off">
+      <button type="submit">Continue</button>
+      <p class="help">Find your API token in Missive Settings &rarr; API. Missive may then ask you to approve access: that turns on search, archive, rules and calendars.</p>`;
+  const intro = params.knownAs
+    ? 'You have connected this before. Continue without pasting your token again.'
+    : 'Paste your Missive API token. You only need to do this once in this browser. It is stored encrypted.';
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -35,23 +51,22 @@ export function renderAuthorizeForm(params: AuthorizeFormParams): string {
     button:hover { background: #3a7bc8; }
     button:disabled { background: #999; cursor: not-allowed; }
     .error { background: #fef2f2; color: #dc2626; padding: 10px 14px; border-radius: 6px; font-size: 0.85em; margin-bottom: 16px; border: 1px solid #fecaca; }
+    button.link { width: auto; margin: 0; padding: 0; background: none; color: #4a90d9; font-size: 1em; font-weight: 400; }
     .help { font-size: 0.8em; color: #999; margin-top: 12px; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Connect to Missive</h1>
-    <p>Paste your Missive API token to authorize this MCP client. Your token will be encrypted and stored securely.</p>
+    <p>${intro}</p>
+    <p>This gives <strong>${escapeHtml(params.clientHost)}</strong> access to your Missive.</p>
     ${errorHtml}
     <form method="POST" action="/authorize-submit">
       <input type="hidden" name="client_id" value="${escapeAttr(params.clientId)}">
       <input type="hidden" name="redirect_uri" value="${escapeAttr(params.redirectUri)}">
       <input type="hidden" name="code_challenge" value="${escapeAttr(params.codeChallenge)}">
       <input type="hidden" name="state" value="${escapeAttr(params.state || '')}">
-      <label for="pat">Missive API Token</label>
-      <input type="password" id="pat" name="pat" required minlength="20" placeholder="Paste your API token" autocomplete="off">
-      <button type="submit">Authorize</button>
-      <p class="help">Find your API token in Missive Settings &rarr; API.</p>
+      ${fields}
     </form>
   </div>
 </body>

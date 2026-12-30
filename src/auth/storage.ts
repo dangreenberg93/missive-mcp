@@ -17,6 +17,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -145,6 +146,61 @@ export function storeUser(userId: string, pat: string): void {
 export function getUserPat(userId: string): string | undefined {
   const user = readRecord('users', userId, users);
   return user && decrypt(user.encryptedPat);
+}
+
+// --- Missive's own MCP server ---
+
+/** Our app registration at Missive, one per callback address. */
+export function getOfficialApp(callbackUrl: string): string | undefined {
+  const app = readJson<{ callbackUrl: string; clientId: string }>('official-app.json');
+  return app?.callbackUrl === callbackUrl ? app.clientId : undefined;
+}
+
+export function storeOfficialApp(callbackUrl: string, clientId: string): void {
+  writeRecord('.', 'official-app', { callbackUrl, clientId });
+}
+
+export interface OfficialGrant {
+  clientId: string;
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt: number;
+}
+
+/** Always read from disk: unlike the other records, this one changes. */
+export function getOfficialGrant(userId: string): OfficialGrant | undefined {
+  const stored = isRecordId(userId) ? readJson<EncryptedValue>('official', `${userId}.json`) : undefined;
+  try {
+    return stored && (JSON.parse(decrypt(stored, `official-${userId}`)) as OfficialGrant);
+  } catch {
+    return undefined;
+  }
+}
+
+export function storeOfficialGrant(userId: string, grant: OfficialGrant): void {
+  writeRecord('official', userId, encrypt(JSON.stringify(grant), `official-${userId}`));
+}
+
+export function removeOfficialGrant(userId: string): void {
+  rmSync(join(DATA_DIR, 'official', `${userId}.json`), { force: true });
+}
+
+// --- Sealed values that travel through the browser ---
+
+export function seal(purpose: string, data: object, ttlMs: number): string {
+  const { iv, encrypted, tag } = encrypt(JSON.stringify({ data, expiresAt: Date.now() + ttlMs }), purpose);
+  return `${iv}.${encrypted}.${tag}`;
+}
+
+export function unseal<T>(purpose: string, value: string | undefined): T | undefined {
+  const [iv, encrypted, tag, ...rest] = (value ?? '').split('.');
+  if (!iv || !encrypted || !tag || rest.length > 0) return undefined;
+  try {
+    const { data, expiresAt } = JSON.parse(decrypt({ iv, encrypted, tag }, purpose)) as { data: T; expiresAt: number };
+    return Date.now() <= expiresAt ? data : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // --- Authorization codes ---

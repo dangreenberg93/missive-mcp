@@ -7,7 +7,7 @@ const json = (body, status = 200, headers = {}) =>
   new Response(status === 204 ? null : JSON.stringify(body), { status, headers });
 
 export function fakeMissive({ conversationId, messages = [], sanitize = (html) => html }) {
-  const state = { files: new Map(), calls: [], drafts: new Map(), rateLimitNext: 0, active: 0, maxActive: 0, mergedInto: undefined, sent: [], scheduled: [], failSend: 0, failDelete: false, beforeCreate: undefined };
+  const state = { files: new Map(), calls: [], drafts: new Map(), rateLimitNext: 0, active: 0, maxActive: 0, mergedInto: undefined, sent: [], conversations: [], scheduled: [], failSend: 0, failDelete: false, beforeCreate: undefined };
 
   function respond(method, path, query, body) {
     if (state.rateLimitNext > 0) {
@@ -21,6 +21,10 @@ export function fakeMissive({ conversationId, messages = [], sanitize = (html) =
       if (kind === 'messages') return json({ messages: messages.map(({ body: _body, ...rest }) => rest) });
       if (kind === 'drafts') return json({ drafts: [...state.drafts.values()].filter((d) => d.conversation.id === id) });
       return json({ [kind]: [] });
+    }
+    if (method === 'GET' && path === '/conversations') {
+      const until = Number(query.get('until') ?? Infinity);
+      return json({ conversations: state.conversations.filter((c) => c.last_activity_at <= until).slice(0, Number(query.get('limit'))) });
     }
     if (method === 'GET' && path.startsWith('/conversations/')) {
       return json({ conversations: [{ id: state.mergedInto ?? conversationId, organization: { id: 'org-1' } }] });
