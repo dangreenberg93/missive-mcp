@@ -6,7 +6,7 @@
  *
  * - read:        changes nothing
  * - write:       adds something, and overwrites nothing
- * - destructive: changes, overwrites or removes something that already exists
+ * - destructive: changes, overwrites or removes something that already exists, or cannot be undone
  */
 export type ToolKind = 'read' | 'write' | 'destructive';
 
@@ -34,6 +34,8 @@ export const TOOL_KINDS: Record<string, ToolKind> = {
   list_drafts: 'read',
   reply_to_conversation: 'write',
   create_draft: 'write',
+  update_draft: 'destructive',
+  send_draft: 'destructive',
   delete_draft: 'destructive',
 
   // Tasks

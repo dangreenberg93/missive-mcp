@@ -126,12 +126,23 @@ export function hasContent(html: string): boolean {
   return htmlToText(html) !== '' || /<img\b/i.test(html);
 }
 
-/** The part of a stored draft the author wrote: without Missive's signature and quoted history. */
-export function authoredPart(storedHtml: string): string {
+/**
+ * Splits a stored draft into what the author wrote and what Missive added below it: the blank
+ * line, the signature and the quoted history.
+ */
+export function splitStoredBody(storedHtml: string): { authored: string; added: string } {
   const cut = storedHtml.search(/<div[^>]*class="missive_(signature|quote)"/i);
-  if (cut === -1) return storedHtml;
-  // Missive puts "<div>On <date>, <sender> wrote:</div>" right before the quote.
-  return storedHtml.slice(0, cut).replace(/(<div><br><\/div>)?\s*<div>On [^<]*wrote:<\/div>\s*$/, '');
+  if (cut === -1) return { authored: storedHtml, added: '' };
+  const authored = storedHtml
+    .slice(0, cut)
+    // Missive puts "<div>On <date>, <sender> wrote:</div>" right before the quote.
+    .replace(/\s*<div>On [^<]*wrote:<\/div>\s*$/, '')
+    .replace(/(\s*(<div><br\s*\/?><\/div>|<br\s*\/?>))+\s*$/i, '');
+  return { authored, added: storedHtml.slice(authored.length) };
+}
+
+export function authoredPart(storedHtml: string): string {
+  return splitStoredBody(storedHtml).authored;
 }
 
 function words(html: string): string[] {

@@ -226,3 +226,133 @@ test('a table reaches Missive whole, and one Missive altered is reported', async
   assert.equal(bad.isError, true);
   assert.match(bad.data.problems.join(), /changed a table/);
 });
+
+const FILE = { filename: 'po.txt', base64_data: Buffer.from('hello').toString('base64') };
+async function withDraft(options) {
+  const ctx = await connect(options);
+  const { data } = await ctx.call('reply_to_conversation', {
+    conversation_id: CONVERSATION,
+    body: 'First version',
+    cc_fields: [{ address: 'cc@example.com' }],
+    attachments: [FILE],
+    add_default_signature: true,
+  });
+  return { ...ctx, id: data.draft_id };
+}
+const RECIPIENTS = ['vendor@example.com', 'CC@example.com'];
+
+test('update_draft changes only what was asked and replaces the old draft', async () => {
+  const { missive, call, id } = await withDraft();
+  const { data } = await call('update_draft', {
+    draft_id: id,
+    body: 'New\n\n{{table1}}',
+    tables: [{ columns: ['A'], rows: [['1']] }],
+    cc_fields: [],
+  });
+  assert.equal(data.verified, true);
+  assert.equal(data.replaced_draft_id, id);
+  assert.deepEqual([...missive.drafts.keys()], [data.draft_id]);
+  const stored = missive.drafts.get(data.draft_id);
+  assert.match(stored.body, /New.*<table.*missive_signature.*wrote:.*missive_quote/);
+  assert.equal(stored.body.match(/missive_signature/g).length, 1);
+  assert.doesNotMatch(stored.body, /First version/);
+  assert.deepEqual([stored.subject, stored.cc_fields, stored.to_fields[0].address], ['Re: Rates', [], 'vendor@example.com']);
+  assert.equal(stored.attachments[0].filename, 'po.txt');
+
+  const subjectOnly = await call('update_draft', { draft_id: data.draft_id, subject: 'Other', remove_attachment_ids: [stored.attachments[0].id] });
+  const after = missive.drafts.get(subjectOnly.data.draft_id);
+  assert.deepEqual([after.subject, after.body, after.attachments], ['Other', stored.body, []]);
+});
+
+test('update_draft leaves the original alone when anything goes wrong', async () => {
+  const { missive, call, id } = await withDraft();
+  assert.equal((await call('update_draft', { draft_id: id })).isError, true);
+  assert.equal((await call('update_draft', { draft_id: id, body: ' ' })).isError, true);
+
+  // Someone edits it in Missive at the same moment.
+  missive.beforeCreate = () => { missive.drafts.get(id).updated_at = 2; };
+  const raced = await call('update_draft', { draft_id: id, body: 'Mine' });
+  assert.match(raced.text, /Someone changed the draft/);
+  assert.deepEqual([...missive.drafts.keys()], [id]);
+
+  // Missive drops the new body.
+  let first = true;
+  const lossy = await withDraft({ sanitize: (html) => (first ? ((first = false), html) : '') });
+  const lost = await lossy.call('update_draft', { draft_id: lossy.id, body: 'Some new words here' });
+  assert.match(lost.text, /not saved correctly.*unchanged/);
+  assert.deepEqual([...lossy.missive.drafts.keys()], [lossy.id]);
+});
+
+test('send_draft sends what is stored, once', async () => {
+  const { missive, call, id } = await withDraft();
+  const stored = missive.drafts.get(id);
+  const { data } = await call('send_draft', { draft_id: id, recipients: RECIPIENTS, subject: 'Re: Rates' });
+  assert.equal(data.status, 'sent');
+  assert.equal(data.verified, true);
+  assert.equal(missive.sent.length, 1);
+  assert.equal(missive.sent[0].body, stored.body);
+  assert.equal(missive.sent[0].conversation.id, CONVERSATION);
+  assert.equal(missive.sent[0].attachments[0].filename, 'po.txt');
+  assert.equal(missive.drafts.size, 0);
+  const again = await call('send_draft', { draft_id: id, recipients: RECIPIENTS, subject: 'Re: Rates' });
+  assert.equal(again.isError, true);
+  const sentAgain = await call('send_draft', { draft_id: data.message_id, recipients: RECIPIENTS, subject: 'Re: Rates' });
+  assert.match(sentAgain.text, /not an unsent draft/);
+  assert.equal(missive.sent.length, 1);
+});
+
+test('send_draft sends nothing when the draft is not what the caller thinks', async () => {
+  const { missive, call, id } = await withDraft();
+  const wrong = await call('send_draft', { draft_id: id, recipients: ['vendor@example.com'], subject: 'Re: Rates' });
+  assert.match(wrong.text, /Nothing was sent.*cc@example.com/);
+  assert.match((await call('send_draft', { draft_id: id, recipients: RECIPIENTS, subject: 'Hi' })).text, /Nothing was sent/);
+  assert.equal(missive.sent.length, 0);
+  assert.equal(missive.drafts.size, 1);
+});
+
+test('a refused send can be tried again, an unclear one cannot', async () => {
+  const { missive, call, id } = await withDraft();
+  const args = { draft_id: id, recipients: RECIPIENTS, subject: 'Re: Rates' };
+  missive.failSend = 400;
+  assert.match((await call('send_draft', args)).text, /refused/);
+  missive.failSend = 502;
+  assert.match((await call('send_draft', args)).text, /unclear.*Do NOT try again/);
+  missive.failSend = 0;
+  assert.match((await call('send_draft', args)).text, /ended unclear/);
+  assert.equal(missive.sent.length, 0);
+
+  const stuck = await withDraft();
+  stuck.missive.failDelete = true;
+  const { data } = await stuck.call('send_draft', { ...args, draft_id: stuck.id });
+  assert.equal(data.status, 'sent');
+  assert.match(data.problems.join(), /old draft .* still there/);
+  await stuck.call('send_draft', { ...args, draft_id: stuck.id });
+  assert.equal(stuck.missive.sent.length, 1);
+});
+
+test('nothing but send_draft ever sends', async () => {
+  const { missive, call } = await connect();
+  await call('reply_to_conversation', { conversation_id: CONVERSATION, body: 'x' });
+  await call('create_draft', { to_fields: [{ address: 'a@example.com' }], subject: 's', body: 'b' });
+  assert.equal(missive.sent.length, 0);
+  assert.equal((await call('create_draft', { to_fields: [{ address: 'a@example.com' }], subject: 's', body: 'b', send: true })).isError, true);
+});
+
+test('send_draft can schedule, and a scheduled email is not taken for a draft', async () => {
+  const { missive, call, id } = await withDraft();
+  const args = { draft_id: id, recipients: RECIPIENTS, subject: 'Re: Rates' };
+  assert.match((await call('send_draft', { ...args, send_at: '2020-01-01T09:00:00Z' })).text, /in the past/);
+  assert.match((await call('send_draft', { ...args, auto_followup: true })).text, /needs send_at/);
+  assert.equal((await call('send_draft', { ...args, send_at: '2099-01-01T09:00:00' })).isError, true);
+  const { data } = await call('send_draft', { ...args, send_at: '2099-01-01T09:00:00-05:00', auto_followup: true });
+  assert.deepEqual([data.status, data.send_at], ['scheduled', '2099-01-01T14:00:00.000Z']);
+  assert.equal(missive.sent.length, 0);
+  assert.deepEqual([missive.scheduled[0].send, missive.scheduled[0].auto_followup], [false, true]);
+  assert.match((await call('update_draft', { draft_id: data.message_id, subject: 'x' })).text, /scheduled to send/);
+});
+
+test('saved responses can be searched', async () => {
+  const { call } = await connect();
+  const { data } = await call('list_responses', { search: 'refund POLICY' });
+  assert.deepEqual(data.map((r) => r.id), ['r1']);
+});

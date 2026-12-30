@@ -134,7 +134,10 @@ export interface Message {
   cc_fields?: EmailAddress[];
   bcc_fields?: EmailAddress[];
   reply_to_fields?: EmailAddress[];
-  delivered_at?: number;
+  type?: string;
+  delivered_at?: number | null;
+  updated_at?: number;
+  email_message_id?: string;
   attachments?: Attachment[];
   author?: User;
   conversation?: string | { id: string };
@@ -158,6 +161,7 @@ export interface Draft {
   cc_fields?: EmailAddress[];
   bcc_fields?: EmailAddress[];
   conversation?: string;
+  attachments?: Attachment[];
   send_at?: number;
   preview?: string;
   author?: User;

@@ -77,7 +77,7 @@ PATs are encrypted at rest with AES-256-GCM. Access tokens expire after 1 hour, 
 
 ## Tools
 
-Every tool is marked read-only or write (`src/tool-catalog.ts`), so Claude lists them in two groups with separate Allow / Ask settings. Nothing here can send an email. Unknown arguments are rejected.
+Every tool is marked read-only or write (`src/tool-catalog.ts`), so Claude lists them in two groups with separate Allow / Ask settings. Only `send_draft` can send an email. Unknown arguments are rejected.
 
 ### Read-only
 
@@ -107,11 +107,15 @@ Every tool is marked read-only or write (`src/tool-catalog.ts`), so Claude lists
 | `update_conversation` * | Close, reopen, assign, label, move or rename, without leaving a note |
 | `update_task` * | Change or complete a task |
 | `update_contact` * | Change a contact |
+| `update_draft` * | Edit an unsent draft |
 | `delete_draft` * | Delete an unsent draft |
+| `send_draft` * | **Send** an existing draft, now or at a set time |
 
-\* Changes or removes something that exists (`destructiveHint`).
+\* Changes or removes something that exists, or cannot be undone (`destructiveHint`). Set `send_draft` to Ask in Claude, so that a person approves every email.
 
-Both draft tools read the draft back and compare it with what was sent, because Missive answers "created" even when it drops part of the body. `verified: false` comes with a list of problems.
+The draft tools read the draft back and compare it with what was sent, because Missive answers "created" even when it drops part of the body. `verified: false` comes with a list of problems.
+
+Missive has no call to edit a draft or to send one that exists. `update_draft` and `send_draft` create it again from what is stored and then delete the original, so the draft ID changes. `send_draft` needs the exact recipients and subject, and sends nothing if they do not match the draft. Missive's outgoing rules run as usual.
 
 ## Examples
 
@@ -124,7 +128,8 @@ Use list_conversations with inbox=true to see recent conversations.
 ```
 1. Use list_conversations to find the conversation
 2. Use get_conversation_timeline to see the full thread
-3. Use reply_to_conversation to draft the reply, then send it from Missive
+3. Use reply_to_conversation to draft the reply
+4. Send it from Missive, or with send_draft
 ```
 
 ### Put a table in an email

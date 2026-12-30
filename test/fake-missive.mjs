@@ -7,7 +7,7 @@ const json = (body, status = 200, headers = {}) =>
   new Response(status === 204 ? null : JSON.stringify(body), { status, headers });
 
 export function fakeMissive({ conversationId, messages = [], sanitize = (html) => html }) {
-  const state = { calls: [], drafts: new Map(), rateLimitNext: 0, active: 0, maxActive: 0, mergedInto: undefined };
+  const state = { files: new Map(), calls: [], drafts: new Map(), rateLimitNext: 0, active: 0, maxActive: 0, mergedInto: undefined, sent: [], scheduled: [], failSend: 0, failDelete: false, beforeCreate: undefined };
 
   function respond(method, path, query, body) {
     if (state.rateLimitNext > 0) {
@@ -26,30 +26,51 @@ export function fakeMissive({ conversationId, messages = [], sanitize = (html) =
       return json({ conversations: [{ id: state.mergedInto ?? conversationId, organization: { id: 'org-1' } }] });
     }
     if (method === 'PATCH' && path.startsWith('/conversations/')) return json({ conversations: body.conversations });
+    if (path === '/responses') return json({ responses: [{ id: 'r1', title: 'Refund', body: 'Our <b>policy</b>' }, { id: 'r2', title: 'Hours', body: 'x' }] });
     if (path === '/users') return json({ users: [{ id: 'u1', email: ME, me: true }, { id: 'u2', email: 'x@example.com' }] });
     if (method === 'POST' && path === '/drafts') {
       const draft = body.drafts;
+      state.beforeCreate?.(draft);
+      if (draft.send && state.failSend) return json({ error: 'send failed' }, state.failSend);
       const id = randomUUID();
       // Without a conversation id a draft always starts a new conversation.
       const conversation = draft.conversation ?? randomUUID();
       let html = sanitize(draft.body);
       if (draft.add_default_signature) html += '<div class="missive_signature">Best, Me</div>';
       if (draft.quote_previous_message) html += '<div>On Monday, X wrote:</div><div class="missive_quote">old text</div>';
-      state.drafts.set(id, { ...draft, id, body: html, conversation: { id: conversation } });
+      const attachments = (draft.attachments ?? []).map(({ filename, base64_data }) => {
+        const fileId = randomUUID();
+        state.files.set(`/files/${fileId}`, Buffer.from(base64_data, 'base64'));
+        return { id: fileId, filename, size: 1, url: `https://attachments.example.com/files/${fileId}` };
+      });
+      const stored = { ...draft, id, body: html, attachments, type: 'email', updated_at: 1, email_message_id: '<>', conversation: { id: conversation } };
+      if (draft.send_at) {
+        state.scheduled.push({ ...stored, email_message_id: `<${id}@example.com>` });
+      } else if (draft.send) {
+        Object.assign(stored, { email_message_id: `<${id}@example.com>`, delivered_at: 500 });
+        state.sent.push(stored);
+        messages.unshift(stored);
+      } else {
+        state.drafts.set(id, stored);
+      }
       return json({ drafts: { id, conversation } }, 201);
     }
     if (method === 'GET' && path.startsWith('/messages/')) {
-      const found = path.slice(10).split(',').map((id) => state.drafts.get(id) ?? messages.find((m) => m.id === id));
+      const found = path.slice(10).split(',').map((id) => state.drafts.get(id) ?? [...state.scheduled, ...messages].find((m) => m.id === id));
       if (found.some((m) => !m)) return json({ error: 'not found' }, 404);
       return json({ messages: found.length === 1 ? found[0] : found });
     }
     if (method === 'POST') return json(body, 201);
-    if (method === 'DELETE') return json(null, 204);
+    if (method === 'DELETE' && path.startsWith('/drafts/')) {
+      if (state.failDelete) return json({ error: 'no' }, 500);
+      return state.drafts.delete(path.slice(8)) ? json(null, 204) : json({ error: 'not found' }, 404);
+    }
     return json({ error: `unhandled ${method} ${path}` }, 500);
   }
 
   state.fetch = async (url, init = {}) => {
     const { pathname, searchParams } = new URL(url);
+    if (pathname.startsWith('/files/')) return new Response(state.files.get(pathname));
     const path = pathname.replace(/^\/v1/, '');
     const method = init.method ?? 'GET';
     const body = init.body ? JSON.parse(init.body) : undefined;

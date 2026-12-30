@@ -32,6 +32,7 @@ Deploy with `scripts/deploy-cloud-run.sh` from a clean, pushed checkout, so that
 - `src/server.ts` — remote mode: Express server with OAuth, StreamableHTTPServerTransport
 
 - `src/mcp-server.ts` — builds the server for both modes; adds annotations and strict input schemas to every tool
+- `src/draft-store.ts` — saves, checks, rebuilds and sends drafts. Never delete the original before the new one is checked, and never retry a send whose outcome is unclear
 - `src/email-table.ts` — the one house style for tables in emails (`tables` field, Markdown and plain HTML tables all go through it)
 - `src/tool-catalog.ts` — read / write / destructive for every tool. A new tool must be added here
 
@@ -48,7 +49,7 @@ Each tool file exports `registerXxxTools(server: McpServer, getClient: ClientRes
 - `reference.ts` — organizations, teams, users, contact books, labels (with per-user TTL caching)
 - `conversations.ts` — list/get conversations, team inbox stats
 - `messages.ts` — `get_message` and `get_conversation_timeline` (unified view of messages/posts/comments, plus pending drafts)
-- `drafts.ts` — reply/create/list/delete drafts. There is no send tool, on purpose
+- `drafts.ts` — reply/create/list/update/delete drafts, and `send_draft`, the only tool that sends
 - `attachments.ts` — list and download attachments
 - `contacts.ts` — CRUD for contacts
 - `management.ts` — `create_post` (internal note) and `update_conversation` (silent state changes)
@@ -61,6 +62,8 @@ Each tool file exports `registerXxxTools(server: McpServer, getClient: ClientRes
 - `GET /conversations/:id/messages` leaves out drafts; `GET /messages/:id` returns a draft with its body.
 - Draft HTML is sanitized silently: unknown tags like `<PO number>` vanish and an unclosed tag drops the rest. `src/draft-body.ts` escapes these, and every draft is read back.
 - `quote_previous_message` quotes only the latest message.
+- There is no call to edit or send an existing draft (`PATCH` and `PUT` answer 404). Stored HTML posted again comes back unchanged.
+- A scheduled email is not in the drafts list, and has a real `email_message_id`; a draft has `<>`.
 - `notification` is required on posts.
 
 ### Auth (`src/auth/`)

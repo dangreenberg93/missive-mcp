@@ -13,7 +13,7 @@ Apply this section when the conversation belongs to the **Pale Blue Dot** Missiv
 
 1. Read `get_conversation_timeline` before any draft
 2. Check internal posts/comments for assignment notes, "hold off", or context
-3. Draft with `reply_to_conversation` — never send
+3. Draft with `reply_to_conversation`. Send only when the user asks
 4. If unsure about scope, pricing, or commitments, draft a internal note suggestion instead of committing in the reply
 
 ### What not to do

@@ -13,12 +13,12 @@ Apply this section when the conversation belongs to the **Voyager** Missive orga
 
 1. Read `get_conversation_timeline` before any draft
 2. Check posts/comments for support tier, bug status, or "do not reply" notes
-3. Draft with `reply_to_conversation` — never send
+3. Draft with `reply_to_conversation`. Send only when the user asks
 4. For technical threads, reference what the customer reported before proposing solutions
 
 ### Voyager MCP integration
 
-When the **Voyager MCP** connector is also enabled in Claude, use both together. Voyager is the source of truth for orders; Missive is the source of truth for email. This MCP never sends — drafts only.
+When the **Voyager MCP** connector is also enabled in Claude, use both together. Voyager is the source of truth for orders; Missive is the source of truth for email. Draft first, and send only when the user asks.
 
 #### Order email → Voyager → Missive draft
 
@@ -82,7 +82,7 @@ No manual download from Missive UI required.
 
 ### What not to do
 
-- Do not send email — no send tool exists; human sends from Missive
+- Do not send email unless the user asked to send that email
 - Do not send API keys, credentials, or internal URLs in drafts
 - Do not confirm bug fixes or ship dates unless Voyager data or the user supports it
 - Do not merge Voyager and PBD context — treat orgs separately even if the contact is the same person
