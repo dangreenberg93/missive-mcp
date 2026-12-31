@@ -16,7 +16,7 @@ A conversation is an email thread containing three types of items:
 - **Posts**: Internal notes and state changes (assign, close, label) — visible only to team
 - **Comments**: Sidebar discussions about the conversation — visible only to team
 
-Use `get_conversation_timeline` to fetch all three types interleaved chronologically, matching how Missive displays them. Treat posts and comments as binding context before drafting.
+Use `get_conversation_timeline` to fetch all three types interleaved chronologically, matching how Missive displays them. Emails come in full. If `has_older` is true, read the older pages too before drafting. Treat posts and comments as binding context before drafting.
 
 ## Finding a conversation
 
@@ -55,7 +55,7 @@ If Claude also has the **Voyager MCP** connector enabled, see the Voyager-specif
 
 ## Formatting
 
-Draft bodies can be HTML or plain text; line breaks and paragraphs are kept. Write only your own message: the quoted history is added for you. With `add_default_signature: true`, do not type a signature block.
+Draft bodies can be HTML or plain text; line breaks and paragraphs are kept. Write only your own message: the quoted history is added for you. The user's Missive signature is added too, so do not type a closing or signature. Check `signature_text` in the result: if it has no closing word such as "Thanks", you may add one with `update_draft`. Pass `add_default_signature: false` only if the user wants none.
 
 ## Tables
 

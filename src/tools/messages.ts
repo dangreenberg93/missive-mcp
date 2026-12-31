@@ -4,6 +4,7 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
+import type { MissiveClient } from '../client.js';
 import type { ClientResolver } from '../types/tools.js';
 import type {
   DraftsResponse,
@@ -13,14 +14,6 @@ import type {
   Post,
   Comment,
 } from '../types/missive.js';
-import {
-  getCache,
-  addToCache,
-  getCachedItems,
-  getCacheBounds,
-  getCacheStats,
-  clearMessageCache,
-} from '../cache.js';
 import { NotFoundError } from '../errors.js';
 import {
   normalizeMessagesResponse,
@@ -28,6 +21,8 @@ import {
   hydrateMessageBodies,
 } from '../message-fetch.js';
 import { htmlToReadableText } from '../draft-body.js';
+import { withoutRepeatedHistory } from '../quoted-history.js';
+import { jsonResult } from './result.js';
 import { summarizeAttachment } from '../attachment-utils.js';
 
 /**
@@ -88,8 +83,39 @@ function formatMessageResult(
   };
 }
 
-function userPrefix(extra: { authInfo?: { extra?: Record<string, unknown> } }): string {
-  return (extra.authInfo?.extra?.userId as string) || 'default';
+/** Keeps one result readable for the model. What does not fit goes to the next page, never cut. */
+const MAX_TIMELINE_CHARS = 60_000;
+/** Only for a single enormous email. */
+const MAX_MESSAGE_CHARS = 50_000;
+
+/** Newest first, back to `count` items. `more` is true if older ones were not fetched. */
+async function fetchNewest<T extends { id: string }>(
+  client: MissiveClient,
+  path: string,
+  key: 'messages' | 'posts' | 'comments',
+  timeOf: (item: T) => number,
+  count: number,
+  olderThan?: number
+): Promise<{ items: T[]; more: boolean }> {
+  const items = new Map<string, T>();
+  let until = olderThan;
+  while (true) {
+    const response = await client.get<Record<string, T[]>>(`${path}/${key}`, {
+      limit: 10, // The API maximum inside a conversation.
+      ...(until === undefined ? {} : { until: String(until) }),
+    });
+    const page = response[key] ?? [];
+    const known = items.size;
+    for (const item of page) {
+      if (olderThan === undefined || timeOf(item) < olderThan) items.set(item.id, item);
+    }
+    if (page.length < 10) return { items: [...items.values()], more: false };
+    const last = timeOf(page[page.length - 1]);
+    // `until` includes the given moment, so a page can repeat what we have.
+    if (items.size === known && last === until) return { items: [...items.values()], more: false };
+    if (items.size >= count) return { items: [...items.values()], more: true };
+    until = last;
+  }
 }
 
 export function registerMessageTools(server: McpServer, getClient: ClientResolver): void {
@@ -101,8 +127,8 @@ export function registerMessageTools(server: McpServer, getClient: ClientResolve
       description: `Gets a single message by ID with full body content. Supports body processing options to manage size.
 
 Body format options:
-- full: Returns complete body (may be large for HTML emails)
-- truncated: Truncates body to max_body_length (default)
+- full: Returns the complete text (default)
+- truncated: Truncates body to max_body_length
 - preview: Returns first 500 characters only
 
 Use strip_html=true (default) to convert HTML to plain text.
@@ -119,7 +145,7 @@ For outbound messages sent via the API, GET /messages/{id} may return 404. Pass 
           ),
         body_format: z
           .enum(['full', 'truncated', 'preview'])
-          .default('truncated')
+          .default('full')
           .describe('How to process the message body'),
         strip_html: z
           .boolean()
@@ -197,9 +223,9 @@ Each item has a "type" field ("message", "post", or "comment") to identify what 
 
 Unsent drafts are not part of the timeline. They are returned separately as pending_drafts.
 
-Tables in emails are shown as Markdown. If a body ends with "truncated", raise max_body_length or use get_message.
+Emails are returned in full, with tables as Markdown. History that a reply quotes is left out when it is already in this conversation.
 
-To paginate backwards: pass older_than with the oldest_timestamp from the previous response.
+If "has_older" is true, there is more before this page: pass older_than with the oldest_timestamp from this response. Do so before relying on the whole thread.
 
 Use get_message with message_id and conversation_id if you need a single message outside the timeline.`,
       inputSchema: {
@@ -218,9 +244,9 @@ Use get_message with message_id and conversation_id if you need a single message
           .optional()
           .describe('Fetch items older than this timestamp (for pagination)'),
         body_format: z
-          .enum(['preview', 'truncated'])
-          .default('truncated')
-          .describe('truncated = the text of each message, up to max_body_length. preview = about the first 140 characters, enough to see what a thread is about.'),
+          .enum(['full', 'truncated', 'preview'])
+          .default('full')
+          .describe('full = the whole text of each message. truncated = cut to max_body_length. preview = about the first 140 characters, enough to see what a thread is about.'),
         strip_html: z
           .boolean()
           .default(true)
@@ -233,197 +259,35 @@ Use get_message with message_id and conversation_id if you need a single message
           .describe('Maximum body length for truncated format'),
       },
     },
-    async ({
-      conversation_id,
-      page_size,
-      older_than,
-      body_format,
-      strip_html,
-      max_body_length,
-    }, extra) => {
-      const prefix = userPrefix(extra);
-      const cacheKey = `${prefix}:${conversation_id}`;
-      const cache = getCache(cacheKey);
+    async ({ conversation_id, page_size, older_than, body_format, strip_html, max_body_length }, extra) => {
       const client = getClient(extra);
-
-      let fetchedMessages = 0;
-      let fetchedPosts = 0;
-      let fetchedComments = 0;
-
-      // Fetch messages with cache-aware stopping
-      async function fetchMessages(until?: string): Promise<number> {
-        let cursor = until;
-        let fetched = 0;
-
-        while (fetched < page_size) {
-          const params: { limit: number; until?: string } = { limit: 10 };
-          if (cursor) params.until = cursor;
-
-          const response = await client.get<{ messages: Message[] }>(
-            `/conversations/${conversation_id}/messages`,
-            params
-          );
-
-          if (response.messages.length === 0) break;
-
-          const result = addToCache(
-            cache.messages,
-            response.messages,
-            (m) => m.delivered_at || 0
-          );
-          fetched += result.newItems.length;
-
-          if (result.hitCache || response.messages.length < 10) break;
-
-          const last = response.messages[response.messages.length - 1];
-          cursor = String(last.delivered_at || 0);
-        }
-
-        return fetched;
-      }
-
-      // Fetch posts with cache-aware stopping
-      async function fetchPosts(until?: string): Promise<number> {
-        let cursor = until;
-        let fetched = 0;
-
-        while (fetched < page_size) {
-          const params: { limit: number; until?: string } = { limit: 10 };
-          if (cursor) params.until = cursor;
-
-          const response = await client.get<{ posts: Post[] }>(
-            `/conversations/${conversation_id}/posts`,
-            params
-          );
-
-          if (response.posts.length === 0) break;
-
-          const result = addToCache(cache.posts, response.posts, (p) => p.created_at);
-          fetched += result.newItems.length;
-
-          if (result.hitCache || response.posts.length < 10) break;
-
-          const last = response.posts[response.posts.length - 1];
-          cursor = String(last.created_at);
-        }
-
-        return fetched;
-      }
-
-      // Fetch comments with cache-aware stopping
-      async function fetchComments(until?: string): Promise<number> {
-        let cursor = until;
-        let fetched = 0;
-
-        while (fetched < page_size) {
-          const params: { limit: number; until?: string } = { limit: 10 };
-          if (cursor) params.until = cursor;
-
-          const response = await client.get<{ comments: Comment[] }>(
-            `/conversations/${conversation_id}/comments`,
-            params
-          );
-
-          if (response.comments.length === 0) break;
-
-          const result = addToCache(
-            cache.comments,
-            response.comments,
-            (c) => c.created_at
-          );
-          fetched += result.newItems.length;
-
-          if (result.hitCache || response.comments.length < 10) break;
-
-          const last = response.comments[response.comments.length - 1];
-          cursor = String(last.created_at);
-        }
-
-        return fetched;
-      }
-
-      // Fetch all types in parallel
-      // If older_than provided, use it as starting cursor
-      const startCursor = older_than ? String(older_than) : undefined;
-      const [msgCount, postCount, commentCount, { drafts }] = await Promise.all([
-        fetchMessages(startCursor),
-        fetchPosts(startCursor),
-        fetchComments(startCursor),
-        client.get<DraftsResponse>(`/conversations/${conversation_id}/drafts`, { limit: 10 }),
+      const path = `/conversations/${conversation_id}`;
+      const [messages, posts, comments, { drafts }] = await Promise.all([
+        fetchNewest<Message>(client, path, 'messages', (m) => m.delivered_at || 0, page_size, older_than),
+        fetchNewest<Post>(client, path, 'posts', (p) => p.created_at, page_size, older_than),
+        fetchNewest<Comment>(client, path, 'comments', (c) => c.created_at, page_size, older_than),
+        client.get<DraftsResponse>(`${path}/drafts`, { limit: 10 }),
       ]);
-      fetchedMessages = msgCount;
-      fetchedPosts = postCount;
-      fetchedComments = commentCount;
 
-      const statsBeforeHydration = getCacheStats(cacheKey);
-      if (
-        body_format === 'truncated' &&
-        fetchedMessages === 0 &&
-        statsBeforeHydration &&
-        statsBeforeHydration.messages > 0
-      ) {
-        clearMessageCache(cacheKey);
-        fetchedMessages = await fetchMessages(startCursor);
-      }
-
-      // Build timeline from cache
-      const updatedMsgBounds = getCacheBounds(cache.messages);
-      const messages = getCachedItems(
-        cache.messages,
-        (m: Message) => m.delivered_at || 0,
-        undefined,
-        older_than
-      );
-      const posts = getCachedItems(
-        cache.posts,
-        (p: Post) => p.created_at,
-        undefined,
-        older_than
-      );
-      const comments = getCachedItems(
-        cache.comments,
-        (c: Comment) => c.created_at,
-        undefined,
-        older_than
-      );
-
-      let hydratedBodies: Map<string, string> | undefined;
-      if (body_format === 'truncated' && messages.length > 0) {
-        hydratedBodies = await hydrateMessageBodies(client, messages.map((m) => m.id));
-      }
-
-      // Determine time window for timeline (based on messages)
-      const oldestMessageTime = updatedMsgBounds.hasItems ? updatedMsgBounds.oldest : 0;
-
-      // Convert to timeline items, filtering posts/comments to message time window
-      const timeline: TimelineItem[] = [];
-
-      for (const m of messages) {
-        const rawBody = hydratedBodies?.get(m.id) || m.body || m.preview;
-        const processedBody = processBody(
-          rawBody,
-          body_format,
-          strip_html,
-          max_body_length
-        );
-        timeline.push({
-          type: 'message',
-          timestamp: m.delivered_at || 0,
-          data: {
-            id: m.id,
-            subject: m.subject,
-            body: processedBody,
-            from_field: m.from_field,
-            to_fields: m.to_fields,
-            delivered_at: m.delivered_at,
-            attachments: m.attachments?.map(summarizeAttachment),
-          },
-        });
-      }
-
-      for (const p of posts) {
-        if (p.created_at >= oldestMessageTime) {
-          timeline.push({
+      let timeline: TimelineItem[] = [
+        ...messages.items.map(
+          (m): TimelineItem => ({
+            type: 'message',
+            timestamp: m.delivered_at || 0,
+            data: {
+              id: m.id,
+              subject: m.subject,
+              body: m.body || m.preview,
+              from_field: m.from_field,
+              to_fields: m.to_fields,
+              cc_fields: m.cc_fields,
+              delivered_at: m.delivered_at,
+              attachments: m.attachments?.map(summarizeAttachment),
+            },
+          })
+        ),
+        ...posts.items.map(
+          (p): TimelineItem => ({
             type: 'post',
             timestamp: p.created_at,
             data: {
@@ -432,20 +296,12 @@ Use get_message with message_id and conversation_id if you need a single message
               author: p.author,
               created_at: p.created_at,
               notification: p.notification,
-              attachments: p.attachments?.map((a) => ({
-                id: a.id,
-                filename: a.filename,
-                size: a.size,
-                content_type: a.content_type,
-              })),
+              attachments: p.attachments?.map(({ id, filename, size, content_type }) => ({ id, filename, size, content_type })),
             },
-          });
-        }
-      }
-
-      for (const c of comments) {
-        if (c.created_at >= oldestMessageTime) {
-          timeline.push({
+          })
+        ),
+        ...comments.items.map(
+          (c): TimelineItem => ({
             type: 'comment',
             timestamp: c.created_at,
             data: {
@@ -455,64 +311,72 @@ Use get_message with message_id and conversation_id if you need a single message
               created_at: c.created_at,
               mentions: c.mentions,
               task: c.task,
-              attachments: c.attachments?.map((a) => ({
-                id: a.id,
-                filename: a.filename,
-                size: a.size,
-                content_type: a.content_type,
-              })),
+              attachments: c.attachments?.map(({ id, filename, size, content_type }) => ({ id, filename, size, content_type })),
             },
-          });
-        }
-      }
+          })
+        ),
+      ].sort((a, b) => a.timestamp - b.timestamp);
 
-      // Sort by timestamp, oldest first (chronological reading order)
-      timeline.sort((a, b) => a.timestamp - b.timestamp);
+      // Before the oldest item of a kind that has more, the timeline would have gaps.
+      const complete = Math.max(
+        0,
+        ...(messages.more ? [Math.min(...messages.items.map((m) => m.delivered_at || 0))] : []),
+        ...(posts.more ? [Math.min(...posts.items.map((p) => p.created_at))] : []),
+        ...(comments.more ? [Math.min(...comments.items.map((c) => c.created_at))] : [])
+      );
+      const fetched = timeline.length;
+      // Items may share the time of the last one fetched, so that moment is left to the next page too.
+      const covered = timeline.filter((item) => item.timestamp > complete);
+      timeline = covered.length > 0 ? covered : timeline.filter((item) => item.timestamp >= complete);
 
-      // Truncate to page_size (keep most recent)
-      const truncated = timeline.length > page_size;
-      const finalTimeline = truncated ? timeline.slice(-page_size) : timeline;
-
-      // Find oldest timestamp for pagination
-      const oldestTimestamp =
-        finalTimeline.length > 0 ? finalTimeline[0].timestamp : null;
-
-      const stats = getCacheStats(cacheKey);
-
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: JSON.stringify(
-              {
-                timeline: finalTimeline,
-                pending_drafts: drafts.map((d) => ({
-                  id: d.id,
-                  subject: d.subject,
-                  preview: d.preview,
-                  from_field: d.from_field,
-                  to_fields: d.to_fields,
-                  author: d.author,
-                  updated_at: d.updated_at,
-                })),
-                oldest_timestamp: oldestTimestamp,
-                counts: {
-                  total: finalTimeline.length,
-                  truncated,
-                },
-                fetched: {
-                  messages: fetchedMessages,
-                  posts: fetchedPosts,
-                  comments: fetchedComments,
-                },
-                cached: stats,
-              },
-              null,
-              2
-            ),
-          },
-        ],
+      /** Starts the page at `start`, or earlier if items there share a timestamp: paging is by time. */
+      const cutAt = (start: number) => {
+        while (start > 0 && timeline[start - 1].timestamp === timeline[start].timestamp) start--;
+        timeline = timeline.slice(start);
       };
+      if (timeline.length > page_size) cutAt(timeline.length - page_size);
+
+      const shown = timeline.flatMap((item) => (item.type === 'message' ? [item.data] : []));
+      if (body_format !== 'preview' && shown.length > 0) {
+        const bodies = await hydrateMessageBodies(client, shown.map((m) => m.id));
+        for (const message of shown) message.body = bodies.get(message.id) || message.body;
+      }
+      const texts = shown.map((m) => (strip_html ? htmlToReadableText(m.body ?? '') : (m.body ?? '')));
+      shown.forEach((message, i) => {
+        const text = strip_html && body_format !== 'preview' ? withoutRepeatedHistory(texts[i], texts.slice(0, i)) : texts[i];
+        message.body = processBody(text, body_format, false, max_body_length);
+        if (message.body.length > MAX_MESSAGE_CHARS) {
+          message.body =
+            message.body.slice(0, MAX_MESSAGE_CHARS) +
+            `\n\n[... ${message.body.length - MAX_MESSAGE_CHARS} more characters: use get_message with body_format full]`;
+        }
+      });
+
+      let size = 0;
+      let start = timeline.length - 1;
+      for (; start >= 0; start--) {
+        size += JSON.stringify(timeline[start]).length;
+        if (size > MAX_TIMELINE_CHARS) break;
+      }
+      if (start >= 0) cutAt(Math.min(start + 1, timeline.length - 1));
+
+      const hasOlder = messages.more || posts.more || comments.more || timeline.length < fetched;
+      return jsonResult({
+        timeline,
+        pending_drafts: drafts.map((d) => ({
+          id: d.id,
+          subject: d.subject,
+          preview: d.preview,
+          from_field: d.from_field,
+          to_fields: d.to_fields,
+          author: d.author,
+          updated_at: d.updated_at,
+        })),
+        count: timeline.length,
+        has_older: hasOlder,
+        oldest_timestamp: timeline[0]?.timestamp ?? null,
+        next_step: hasOlder ? 'Older items exist. Call again with older_than set to oldest_timestamp.' : undefined,
+      });
     }
   );
 }
