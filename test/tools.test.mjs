@@ -203,6 +203,62 @@ test('emails are read in full, with tables as Markdown', async () => {
   assert.match(text, /Thanks,\nVendor x{600}$/);
 });
 
+test('the signature is added unless the user wants none', async () => {
+  const { missive, call } = await connect();
+  const reply = await call('reply_to_conversation', { conversation_id: CONVERSATION, body: 'Hi' });
+  assert.equal(reply.data.signature_added, true);
+  assert.equal(reply.data.signature_text, 'Best, Me');
+  assert.equal(reply.data.stored_text, 'Hi');
+  const email = { to_fields: [{ address: 'a@example.com' }], subject: 'S', body: 'Hi' };
+  assert.equal((await call('create_draft', email)).data.signature_added, true);
+  await call('create_draft', { ...email, add_default_signature: false });
+  assert.doesNotMatch([...missive.drafts.values()].at(-1).body, /missive_signature/);
+});
+
+test('a long email is not cut, and a long thread is split into pages without gaps', async () => {
+  const long = await connect({ messages: [{ ...INBOUND, body: `${'word '.repeat(4000)}end` }] });
+  const whole = (await long.call('get_conversation_timeline', { conversation_id: CONVERSATION })).data;
+  assert.match(whole.timeline[0].data.body, /word end$/);
+  assert.equal(whole.has_older, false);
+
+  // 45 emails of 5,000 characters, two of them always in the same second.
+  const messages = Array.from({ length: 45 }, (_, i) => ({
+    ...INBOUND,
+    id: randomUUID(),
+    delivered_at: 1000 - Math.floor(i / 2),
+    body: `${i} ${'x'.repeat(5000)}`,
+  }));
+  const { call } = await connect({ messages });
+  const seen = [];
+  let older_than;
+  for (let page = 0; page < 20; page++) {
+    const { data, text } = await call('get_conversation_timeline', { conversation_id: CONVERSATION, older_than });
+    assert.ok(text.length < 90_000, String(text.length));
+    seen.unshift(...data.timeline.map((item) => item.data.id));
+    if (!data.has_older) break;
+    older_than = data.oldest_timestamp;
+  }
+  assert.equal(seen.length, 45);
+  assert.equal(new Set(seen).size, 45);
+});
+
+test('quoted history is left out only when it is in the conversation', async () => {
+  const first = { ...INBOUND, body: '<div>Can you ship Tuesday?</div><div>We need 40 pallets of caps at the north dock.</div><div>Sam</div>' };
+  const quote = (inside = '') =>
+    `<div>On Mon, Dec 28, Sam &lt;s@example.com&gt; wrote:</div><div>Can you ship Tuesday?</div>${inside}<div>We need 40 pallets of caps at the north dock.</div><div>Sam</div>`;
+  const read = async (body, messages = [first]) => {
+    const { call } = await connect({ messages: [{ ...OUTBOUND, body }, ...messages] });
+    return (await call('get_conversation_timeline', { conversation_id: CONVERSATION })).data.timeline.at(-1).data.body;
+  };
+  const plain = await read(`<div>Will do.</div>${quote()}`);
+  assert.match(plain, /^Will do\.\n\n\[Quoted history left out/);
+  assert.doesNotMatch(plain, /pallets/);
+  // An answer typed inside the quote stays, with the line it answers.
+  assert.match(await read(`<div>See below.</div>${quote('<div>Yes</div>')}`), /> Can you ship Tuesday\?\nYes$/);
+  // The quoted email is not in this conversation, so it is shown.
+  assert.match(await read(`<div>FYI</div>${quote()}`, []), /FYI[\s\S]*40 pallets/);
+});
+
 test('the timeline shows unsent drafts, and list_drafts shows their text', async () => {
   const { call } = await connect();
   const created = await call('reply_to_conversation', { conversation_id: CONVERSATION, body: 'Find me' });

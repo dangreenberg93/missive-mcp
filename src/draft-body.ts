@@ -105,7 +105,11 @@ export function toDraftHtml(body: string, tables: EmailTable[] = []): string {
   return placed.length > 0 ? wrapInHouseFont(html) : html;
 }
 
-const ENTITIES: Record<string, string> = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+const ENTITIES: Record<string, string> = {
+  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“',
+  ndash: '–', mdash: '—', hellip: '…', bull: '•', middot: '·', deg: '°', times: '×', frac12: '½', frac14: '¼',
+  frac34: '¾', euro: '€', pound: '£', cent: '¢', copy: '©', reg: '®', trade: '™', zwnj: '', zwj: '', shy: '',
+};
 
 /** Readable text of an HTML fragment. */
 export function htmlToText(html: string): string {
@@ -113,11 +117,11 @@ export function htmlToText(html: string): string {
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&#(\d+);/g, (match, code) => {
-      const n = Number(code);
+    .replace(/&#(\d+|x[\da-f]+);/gi, (match, code) => {
+      const n = Number(/^x/i.test(code) ? `0${code}` : code);
       return n <= 0x10ffff ? String.fromCodePoint(n) : match;
     })
-    .replace(/&([a-z]+);/gi, (match, name) => ENTITIES[name.toLowerCase()] ?? match)
+    .replace(/&([a-z]+\d*);/gi, (match, name) => ENTITIES[name.toLowerCase()] ?? match)
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -173,6 +177,15 @@ export function splitStoredBody(storedHtml: string): { authored: string; added: 
 
 export function authoredPart(storedHtml: string): string {
   return splitStoredBody(storedHtml).authored;
+}
+
+/** The signature Missive added to a draft, as text. Empty if there is none. */
+export function signatureText(storedHtml: string): string {
+  const { added } = splitStoredBody(storedHtml);
+  const start = added.search(/<div[^>]*class="missive_signature"/i);
+  if (start === -1) return '';
+  const quote = added.search(/<div>On [^<]*wrote:<\/div>|<div[^>]*class="missive_quote"/i);
+  return htmlToText(added.slice(start, quote > start ? quote : undefined));
 }
 
 function words(html: string): string[] {

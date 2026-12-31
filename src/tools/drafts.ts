@@ -17,7 +17,7 @@ import type {
   UsersResponse,
 } from '../types/missive.js';
 import type { MissiveClient } from '../client.js';
-import { authoredPart, hasContent, htmlToText, splitStoredBody, toDraftHtml } from '../draft-body.js';
+import { authoredPart, hasContent, htmlToText, signatureText, splitStoredBody, toDraftHtml } from '../draft-body.js';
 import {
   conversationLinks,
   draftFromStored,
@@ -96,7 +96,7 @@ function bodySchema() {
   return z
     .string()
     .describe(
-      'Your message only, as HTML or plain text (line breaks are kept). Do not include quoted history. ' +
+      'Your message only, as HTML or plain text (line breaks are kept). Do not include quoted history or a signature: both are added for you. ' +
         'Never pass an empty body. For a table, use the tables field, not HTML or Markdown.'
     );
 }
@@ -141,9 +141,9 @@ function tablesSchema() {
 function signatureSchema() {
   return z
     .boolean()
-    .default(false)
+    .default(true)
     .describe(
-      "Append the from address's own Missive signature, as when composing in Missive. If true, do not type a signature block in the body."
+      "Append the from address's own Missive signature, as when composing in Missive. On unless set to false. Do not type a closing or signature in the body: the result shows the signature that was added."
     );
 }
 
@@ -277,6 +277,7 @@ function draftResult({ id, conversationId, stored, problems }: StoredDraft, draf
       subject: draft.subject,
       attachments: stored?.attachments?.length ? stored.attachments.map((file) => file.filename) : undefined,
       signature_added: draft.add_default_signature ? /class="missive_signature"/i.test(stored?.body ?? '') : undefined,
+      signature_text: (stored && signatureText(stored.body ?? '')) || undefined,
       stored_tables: (stored && tableShape(authoredPart(stored.body ?? '')).tables) || undefined,
       stored_text: stored && htmlToText(authoredPart(stored.body ?? '')),
       next_step: verified

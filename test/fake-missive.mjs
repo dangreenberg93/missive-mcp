@@ -18,7 +18,11 @@ export function fakeMissive({ conversationId, messages = [], sanitize = (html) =
     if (inConversation) {
       if (Number(query.get('limit')) > 10) return json({ error: { message: "max 'limit' value is 10" } }, 400);
       const [, id, kind] = inConversation;
-      if (kind === 'messages') return json({ messages: messages.map(({ body: _body, ...rest }) => rest) });
+      if (kind === 'messages') {
+        const until = Number(query.get('until') ?? Infinity);
+        const page = messages.filter((m) => (m.delivered_at ?? 0) <= until).slice(0, Number(query.get('limit')));
+        return json({ messages: page.map(({ body: _body, ...rest }) => rest) });
+      }
       if (kind === 'drafts') return json({ drafts: [...state.drafts.values()].filter((d) => d.conversation.id === id) });
       return json({ [kind]: [] });
     }

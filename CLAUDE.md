@@ -79,7 +79,7 @@ Each tool file exports `registerXxxTools(server: McpServer, getClient: ClientRes
 ### Other
 
 - `src/types/missive.ts` — Missive API response types including `TimelineItem` discriminated union
-- `src/cache.ts` — per-conversation cache for timeline data with smart stop-on-hit fetching (keyed by `userId:conversationId` in remote mode)
+- `src/quoted-history.ts` — leaves out quoted history that is already in the conversation, and keeps answers typed inside a quote
 - `src/errors.ts` — typed error classes for API responses
 
 ## Tool Registration Pattern
