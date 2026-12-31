@@ -122,6 +122,36 @@ export function htmlToText(html: string): string {
     .trim();
 }
 
+/**
+ * Text of an HTML email for reading: keeps line breaks, and shows data tables as Markdown.
+ * Tables used only for layout (nested, one column or one row) become plain lines.
+ */
+export function htmlToReadableText(html: string): string {
+  const cleaned = html.replace(/<!--[\s\S]*?-->/g, '').replace(/<(style|script|head)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  const tables: string[] = [];
+  // Matches only tables without another table inside.
+  const withTables = cleaned.replace(/<table\b(?:(?!<table\b)[\s\S])*?<\/table\s*>/gi, (table) => {
+    const rows = (table.match(/<tr\b[\s\S]*?(?=<tr\b|<\/table)/gi) ?? [])
+      .map((row) =>
+        (row.match(/<t[dh]\b[\s\S]*?(?=<t[dh]\b|<\/tr|$)/gi) ?? []).map((cell) => htmlToText(cell).replace(/\|/g, '\\|'))
+      )
+      .filter((cells) => cells.some((cell) => cell !== ''));
+    const columns = Math.max(0, ...rows.map((cells) => cells.length));
+    if (rows.length < 2 || columns < 2) return table;
+    const line = (cells: string[]) => `| ${Array.from({ length: columns }, (_, i) => cells[i] ?? '').join(' | ')} |`;
+    tables.push([line(rows[0]), `|${' --- |'.repeat(columns)}`, ...rows.slice(1).map(line)].join('\n'));
+    return `<br>\uE100${tables.length - 1}\uE101<br>`;
+  });
+  return withTables
+    .replace(/\s+/g, ' ')
+    .split(/<br\s*\/?>|<\/(?:p|div|tr|li|h[1-6]|blockquote|table)\s*>/i)
+    .map(htmlToText)
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/\uE100(\d+)\uE101/g, (match, index) => tables[Number(index)] ?? match)
+    .trim();
+}
+
 export function hasContent(html: string): boolean {
   return htmlToText(html) !== '' || /<img\b/i.test(html);
 }
