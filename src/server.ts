@@ -151,8 +151,8 @@ function askForToken(res: express.Response, step: TokenStep, error?: string, sta
 }
 
 /** The request from the query or form, or undefined after answering 400. */
-function clientRequest(source: Record<string, string>, res: express.Response): ClientRequest | undefined {
-  const { client_id, redirect_uri, code_challenge, state } = source;
+function clientRequest(source: Record<string, string> | undefined, res: express.Response): ClientRequest | undefined {
+  const { client_id, redirect_uri, code_challenge, state } = source ?? {};
   if (!client_id || !redirect_uri || !code_challenge) {
     res.status(400).send('Missing required parameters');
   } else if (!isRegisteredRedirect(client_id, redirect_uri)) {
@@ -260,7 +260,7 @@ app.get('/missive/callback', async (req, res) => {
 });
 
 app.post('/authorize-submit', form, async (req, res) => {
-  const step = unseal<TokenStep>('token-step', req.body.step);
+  const step = unseal<TokenStep>('token-step', req.body?.step);
   if (!step) {
     res.status(400).send('This sign-in has expired. Go back to Claude and connect again.');
     return;

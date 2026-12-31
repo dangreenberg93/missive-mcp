@@ -120,4 +120,7 @@ test('the sign-in form refuses a redirect address the client did not register', 
   assert.equal((await form(`${one}/missive/start`, evil)).status, 400);
   assert.equal((await form(`${one}/missive/start`, { ...evil, client_id: '../users' })).status, 400);
   assert.equal((await form(`${one}/authorize-submit`, { step: 'x.y.z', pat: PAT })).status, 400);
+  for (const path of ['/missive/start', '/authorize-submit']) {
+    assert.equal((await fetch(one + path, { method: 'POST' })).status, 400, 'an empty request');
+  }
 });
