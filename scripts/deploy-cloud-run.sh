@@ -59,7 +59,16 @@ for SA in "$CLOUDBUILD_SA" "$RUNTIME_SA"; do
     --quiet >/dev/null
 done
 
-echo "Deploying to Cloud Run (initial pass to discover service URL)..."
+echo "Running tests..."
+(cd "$REPO_ROOT" && npm ci --silent && npm test)
+
+# Keep the live URL while redeploying: sign-in breaks for everyone while BASE_URL is a placeholder.
+CURRENT_URL="$(gcloud run services describe "$SERVICE_NAME" \
+  --project="$PROJECT_ID" \
+  --region="$REGION" \
+  --format='value(status.url)' 2>/dev/null || true)"
+
+echo "Deploying to Cloud Run..."
 gcloud run deploy "$SERVICE_NAME" \
   --project="$PROJECT_ID" \
   --region="$REGION" \
@@ -69,8 +78,8 @@ gcloud run deploy "$SERVICE_NAME" \
   --memory=512Mi \
   --cpu=1 \
   --min-instances=1 \
-  --max-instances=3 \
-  --set-env-vars="DATA_DIR=/data,BASE_URL=https://placeholder.run.app,MCP_INSTRUCTIONS_PROFILE=all" \
+  --max-instances=1 \
+  --set-env-vars="DATA_DIR=/data,BASE_URL=${CURRENT_URL:-https://placeholder.run.app},MCP_INSTRUCTIONS_PROFILE=all" \
   --set-secrets="ENCRYPTION_KEY=${SECRET_NAME}:latest" \
   --add-volume="name=data,type=cloud-storage,bucket=${DATA_BUCKET}" \
   --add-volume-mount="volume=data,mount-path=/data" \
@@ -82,13 +91,15 @@ SERVICE_URL="$(gcloud run services describe "$SERVICE_NAME" \
   --format='value(status.url)')"
 
 echo "Service URL: $SERVICE_URL"
-echo "Updating BASE_URL..."
 
-gcloud run services update "$SERVICE_NAME" \
-  --project="$PROJECT_ID" \
-  --region="$REGION" \
-  --update-env-vars="BASE_URL=${SERVICE_URL}" \
-  --quiet
+if [[ "$SERVICE_URL" != "$CURRENT_URL" ]]; then
+  echo "Updating BASE_URL..."
+  gcloud run services update "$SERVICE_NAME" \
+    --project="$PROJECT_ID" \
+    --region="$REGION" \
+    --update-env-vars="BASE_URL=${SERVICE_URL}" \
+    --quiet
+fi
 
 cat <<EOF
 
@@ -111,7 +122,7 @@ Add to Cursor (~/.cursor/mcp.json):
 Each team member:
 1. Restarts Cursor after adding the MCP server
 2. Completes OAuth when prompted
-3. Pastes their Missive API token (Missive → Settings → API → Create token)
-   Requires Missive Productive plan.
+3. Signs in with Missive, and the first time pastes an API token
+   (Missive → Settings → API → Create a new token). Requires Missive Productive plan.
 
 EOF

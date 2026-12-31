@@ -6,7 +6,10 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
 import type { ClientResolver } from '../types/tools.js';
+import { htmlToText } from '../draft-body.js';
+import { jsonResult } from './result.js';
 import type {
+  CannedResponse,
   OrganizationsResponse,
   TeamsResponse,
   UsersResponse,
@@ -258,6 +261,39 @@ export function registerReferenceTools(server: McpServer, getClient: ClientResol
           },
         ],
       };
+    }
+  );
+
+  // list_responses
+  server.registerTool(
+    'list_responses',
+    {
+      title: 'List Canned Responses',
+      description:
+        "Lists the team's saved responses (email templates) with their text. Check here for approved wording before drafting a routine reply.",
+      inputSchema: {
+        search: z.string().optional().describe('Only those with all these words in the title, subject or text'),
+        organization: z.string().uuid().optional().describe('Filter by organization ID'),
+        limit: z.number().min(1).max(200).default(50).describe('Maximum number to return'),
+        offset: z.number().min(0).default(0).describe('Offset for pagination'),
+      },
+    },
+    async ({ search, ...params }, extra) => {
+      // The API has no search, so with one we read a full page and filter it here.
+      const { responses } = await getClient(extra).get<{ responses: CannedResponse[] }>('/responses', {
+        ...params,
+        limit: search ? 200 : params.limit,
+      });
+      const words = search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+      return jsonResult(
+        responses
+          .map(({ id, title, subject, body }) => ({ id, title, subject, text: htmlToText(body ?? '') }))
+          .filter(({ title, subject, text }) => {
+            const all = `${title} ${subject ?? ''} ${text}`.toLowerCase();
+            return words.every((word) => all.includes(word));
+          })
+          .slice(0, params.limit)
+      );
     }
   );
 }

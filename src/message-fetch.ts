@@ -57,3 +57,53 @@ export async function fetchMessageById(
     throw error;
   }
 }
+
+export function conversationIdOf(message: Message): string | undefined {
+  return typeof message.conversation === 'string' ? message.conversation : message.conversation?.id;
+}
+
+/** Full bodies by message or draft ID. The list endpoints return only a short preview. */
+export async function hydrateMessageBodies(
+  client: MissiveClient,
+  ids: string[]
+): Promise<Map<string, string>> {
+  const bodies = new Map<string, string>();
+
+  for (let i = 0; i < ids.length; i += 10) {
+    const batch = ids.slice(i, i + 10);
+
+    try {
+      const data = await client.get<MessageResponse | { messages: Message | Message[] }>(
+        `/messages/${batch.join(',')}`
+      );
+      for (const message of normalizeMessagesResponse(data)) {
+        if (message.body) {
+          bodies.set(message.id, message.body);
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof NotFoundError)) {
+        throw error;
+      }
+
+      // Batch may fail if any ID is missing; try individually
+      for (const id of batch) {
+        try {
+          const data = await client.get<MessageResponse | { messages: Message | Message[] }>(
+            `/messages/${id}`
+          );
+          const message = normalizeMessagesResponse(data)[0];
+          if (message?.body) {
+            bodies.set(message.id, message.body);
+          }
+        } catch (individualError) {
+          if (!(individualError instanceof NotFoundError)) {
+            throw individualError;
+          }
+        }
+      }
+    }
+  }
+
+  return bodies;
+}

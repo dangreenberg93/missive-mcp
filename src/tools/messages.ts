@@ -6,6 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
 import type { ClientResolver } from '../types/tools.js';
 import type {
+  DraftsResponse,
   MessageResponse,
   TimelineItem,
   Message,
@@ -21,30 +22,13 @@ import {
   clearMessageCache,
 } from '../cache.js';
 import { NotFoundError } from '../errors.js';
-import type { MissiveClient } from '../client.js';
 import {
   normalizeMessagesResponse,
   findMessageInConversation,
+  hydrateMessageBodies,
 } from '../message-fetch.js';
+import { htmlToText } from '../draft-body.js';
 import { summarizeAttachment } from '../attachment-utils.js';
-
-/**
- * Strip HTML tags and normalize whitespace
- */
-function stripHtml(html: string): string {
-  return html
-    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 /**
  * Process message body based on format options
@@ -57,7 +41,7 @@ function processBody(
 ): string {
   if (!body) return '';
 
-  let processed = stripHtmlFlag ? stripHtml(body) : body;
+  let processed = stripHtmlFlag ? htmlToText(body) : body;
 
   if (format === 'preview') {
     return processed.substring(0, 500) + (processed.length > 500 ? '...' : '');
@@ -71,52 +55,6 @@ function processBody(
   }
 
   return processed;
-}
-
-async function hydrateMessageBodies(
-  client: MissiveClient,
-  messages: Message[]
-): Promise<Map<string, string>> {
-  const bodies = new Map<string, string>();
-  const ids = messages.map((m) => m.id);
-
-  for (let i = 0; i < ids.length; i += 10) {
-    const batch = ids.slice(i, i + 10);
-
-    try {
-      const data = await client.get<MessageResponse | { messages: Message | Message[] }>(
-        `/messages/${batch.join(',')}`
-      );
-      for (const message of normalizeMessagesResponse(data)) {
-        if (message.body) {
-          bodies.set(message.id, message.body);
-        }
-      }
-    } catch (error) {
-      if (!(error instanceof NotFoundError)) {
-        throw error;
-      }
-
-      // Batch may fail if any ID is missing; try individually
-      for (const id of batch) {
-        try {
-          const data = await client.get<MessageResponse | { messages: Message | Message[] }>(
-            `/messages/${id}`
-          );
-          const message = normalizeMessagesResponse(data)[0];
-          if (message?.body) {
-            bodies.set(message.id, message.body);
-          }
-        } catch (individualError) {
-          if (!(individualError instanceof NotFoundError)) {
-            throw individualError;
-          }
-        }
-      }
-    }
-  }
-
-  return bodies;
 }
 
 function formatMessageResult(
@@ -257,7 +195,7 @@ This matches how Missive displays conversations - emails, internal notes, state 
 
 Each item has a "type" field ("message", "post", or "comment") to identify what it is.
 
-Uses smart caching: stops fetching when hitting cached data.
+Unsent drafts are not part of the timeline. They are returned separately as pending_drafts.
 
 When body_format is "truncated", full message bodies are fetched via GET /messages/{id} because the conversation messages list only includes short previews (~140 chars).
 
@@ -407,10 +345,11 @@ Use get_message with message_id and conversation_id if you need a single message
       // Fetch all types in parallel
       // If older_than provided, use it as starting cursor
       const startCursor = older_than ? String(older_than) : undefined;
-      const [msgCount, postCount, commentCount] = await Promise.all([
+      const [msgCount, postCount, commentCount, { drafts }] = await Promise.all([
         fetchMessages(startCursor),
         fetchPosts(startCursor),
         fetchComments(startCursor),
+        client.get<DraftsResponse>(`/conversations/${conversation_id}/drafts`, { limit: 10 }),
       ]);
       fetchedMessages = msgCount;
       fetchedPosts = postCount;
@@ -431,17 +370,26 @@ Use get_message with message_id and conversation_id if you need a single message
       const updatedMsgBounds = getCacheBounds(cache.messages);
       const messages = getCachedItems(
         cache.messages,
-        (m: Message) => m.delivered_at || 0
+        (m: Message) => m.delivered_at || 0,
+        undefined,
+        older_than
       );
-      const posts = getCachedItems(cache.posts, (p: Post) => p.created_at);
+      const posts = getCachedItems(
+        cache.posts,
+        (p: Post) => p.created_at,
+        undefined,
+        older_than
+      );
       const comments = getCachedItems(
         cache.comments,
-        (c: Comment) => c.created_at
+        (c: Comment) => c.created_at,
+        undefined,
+        older_than
       );
 
       let hydratedBodies: Map<string, string> | undefined;
       if (body_format === 'truncated' && messages.length > 0) {
-        hydratedBodies = await hydrateMessageBodies(client, messages);
+        hydratedBodies = await hydrateMessageBodies(client, messages.map((m) => m.id));
       }
 
       // Determine time window for timeline (based on messages)
@@ -538,6 +486,15 @@ Use get_message with message_id and conversation_id if you need a single message
             text: JSON.stringify(
               {
                 timeline: finalTimeline,
+                pending_drafts: drafts.map((d) => ({
+                  id: d.id,
+                  subject: d.subject,
+                  preview: d.preview,
+                  from_field: d.from_field,
+                  to_fields: d.to_fields,
+                  author: d.author,
+                  updated_at: d.updated_at,
+                })),
                 oldest_timestamp: oldestTimestamp,
                 counts: {
                   total: finalTimeline.length,

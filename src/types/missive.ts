@@ -35,6 +35,7 @@ export interface User {
   email: string;
   name: string;
   organization: string;
+  me?: boolean;
 }
 
 export interface UsersResponse {
@@ -132,7 +133,11 @@ export interface Message {
   to_fields?: EmailAddress[];
   cc_fields?: EmailAddress[];
   bcc_fields?: EmailAddress[];
-  delivered_at?: number;
+  reply_to_fields?: EmailAddress[];
+  type?: string;
+  delivered_at?: number | null;
+  updated_at?: number;
+  email_message_id?: string;
   attachments?: Attachment[];
   author?: User;
   conversation?: string | { id: string };
@@ -156,14 +161,14 @@ export interface Draft {
   cc_fields?: EmailAddress[];
   bcc_fields?: EmailAddress[];
   conversation?: string;
+  attachments?: Attachment[];
   send_at?: number;
+  preview?: string;
+  author?: User;
+  updated_at?: number;
 }
 
 export interface DraftsResponse extends PaginatedResponse<Draft> {
-  drafts: Draft[];
-}
-
-export interface DraftResponse {
   drafts: Draft[];
 }
 
@@ -211,10 +216,6 @@ export interface PostsResponse {
   posts: Post[];
 }
 
-export interface PostResponse {
-  posts: Post[];
-}
-
 // Comment
 export interface Comment {
   id: string;
@@ -232,6 +233,30 @@ export interface Comment {
 
 export interface CommentsResponse {
   comments: Comment[];
+}
+
+// Task
+export interface Task {
+  id: string;
+  title: string;
+  state: 'todo' | 'in_progress' | 'closed';
+  type: 'task' | 'conversation';
+  conversation?: string | null;
+  description?: string | null;
+  due_at?: number | null;
+  last_activity_at?: number;
+}
+
+export interface TasksResponse {
+  tasks: Task[];
+}
+
+// Canned response
+export interface CannedResponse {
+  id: string;
+  title: string;
+  subject?: string | null;
+  body?: string;
 }
 
 // Timeline item - discriminated union for unified conversation view

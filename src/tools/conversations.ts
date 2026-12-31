@@ -26,6 +26,8 @@ Common filter combinations:
 - email="user@example.com": Search by exact email address
 - domain="example.com": Search by email domain
 
+The Missive API needs a mailbox (inbox, all, assigned, closed, a team_ filter, shared_label...). Without one, all=true is used.
+
 Note: email and domain are mutually exclusive.`,
       inputSchema: {
         // Filters
@@ -67,7 +69,6 @@ Note: email and domain are mutually exclusive.`,
           .uuid()
           .optional()
           .describe('Filter by shared label ID'),
-        team: z.string().uuid().optional().describe('Filter by team ID'),
         team_inbox: z.string().uuid().optional().describe('Filter by team inbox'),
         team_closed: z
           .string()
@@ -97,10 +98,10 @@ Note: email and domain are mutually exclusive.`,
         // Pagination
         limit: z
           .number()
-          .min(1)
+          .min(2)
           .max(50)
           .default(25)
-          .describe('Maximum conversations to return (max 50)'),
+          .describe('Maximum conversations to return (2 to 50)'),
         until: z
           .string()
           .optional()
@@ -121,11 +122,26 @@ Note: email and domain are mutually exclusive.`,
         };
       }
 
+      const hasMailbox = [
+        params.inbox,
+        params.assigned,
+        params.closed,
+        params.snoozed,
+        params.flagged,
+        params.trashed,
+        params.junked,
+        params.drafts,
+        params.shared_label,
+        params.team_inbox,
+        params.team_closed,
+        params.team_all,
+      ].some(Boolean);
+
       const data = await getClient(extra).get<ConversationsResponse>(
         '/conversations',
         {
           inbox: params.inbox,
-          all: params.all,
+          all: params.all || !hasMailbox || undefined,
           assigned: params.assigned,
           closed: params.closed,
           snoozed: params.snoozed,
@@ -134,7 +150,6 @@ Note: email and domain are mutually exclusive.`,
           junked: params.junked,
           drafts: params.drafts,
           shared_label: params.shared_label,
-          team: params.team,
           team_inbox: params.team_inbox,
           team_closed: params.team_closed,
           team_all: params.team_all,
@@ -148,7 +163,7 @@ Note: email and domain are mutually exclusive.`,
 
       const result = {
         conversations: data.conversations,
-        has_more: data.conversations.length === params.limit,
+        has_more: data.conversations.length >= params.limit,
         next_cursor:
           data.conversations.length > 0
             ? String(

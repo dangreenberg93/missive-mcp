@@ -1,127 +1,111 @@
 /**
- * Conversation management tools: create posts, close, label, assign
+ * Conversation management tools: internal notes, and silent state changes
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
 import type { ClientResolver } from '../types/tools.js';
-import type { PostResponse } from '../types/missive.js';
+import type { Conversation, ConversationResponse, Post } from '../types/missive.js';
+import { errorResult, jsonResult } from './result.js';
+
+const ids = (description: string) => z.array(z.string().uuid()).min(1).optional().describe(description);
 
 export function registerManagementTools(server: McpServer, getClient: ClientResolver): void {
-  // create_post
   server.registerTool(
     'create_post',
     {
-      title: 'Create Post',
-      description: `Adds a post to a conversation and optionally changes its state.
+      title: 'Add Internal Note',
+      description: `Adds an internal note to a conversation. Teammates see it at once; the email's recipients never do.
 
-This tool can:
-- Close a conversation: set close=true
-- Add labels: set add_shared_labels=[label_ids]
-- Remove labels: set remove_shared_labels=[label_ids]
-- Assign users: set add_assignees=[user_ids]
-- Move to team: set team=team_id (use force_team=true to override existing team)
-- Add a visible note: set text="your message"
-
-Posts leave a visible trace showing what triggered the action.
-
-Required: conversation and organization IDs.
-Use list_organizations to get org ID, list_users for user IDs, list_shared_labels for label IDs.`,
+This only adds a note. To close, assign, label or move a conversation use update_conversation.`,
       inputSchema: {
-        // Required
-        conversation: z
+        conversation_id: z.string().uuid().describe('Conversation ID'),
+        markdown: z.string().min(1).max(8000).describe('The note, in Markdown'),
+        notification_title: z
           .string()
-          .uuid()
-          .describe('Conversation ID (required)'),
+          .max(200)
+          .default('New note')
+          .describe('Title of the notification teammates get'),
+        reopen: z
+          .boolean()
+          .default(false)
+          .describe('Reopen the conversation if it is closed. By default a note leaves it closed.'),
+      },
+    },
+    async ({ conversation_id, markdown, notification_title, reopen }, extra) => {
+      const { posts } = await getClient(extra).post<{ posts: Post }>('/posts', {
+        posts: {
+          conversation: conversation_id,
+          markdown,
+          // Required by the API, also when nobody is notified.
+          notification: { title: notification_title, body: markdown.slice(0, 200) },
+          reopen,
+        },
+      });
+      return jsonResult({ post: posts });
+    }
+  );
+
+  server.registerTool(
+    'update_conversation',
+    {
+      title: 'Update Conversation',
+      description: `Changes a conversation without leaving a note: close or reopen it, assign or unassign people, add or remove shared labels, move it to a team, rename or recolor it. Changes apply for everyone with access, and label changes can trigger Missive rules.
+
+Get IDs from list_users, list_teams and list_shared_labels. The Missive API cannot archive or snooze.`,
+      inputSchema: {
+        conversation_id: z.string().uuid().describe('Conversation ID'),
+        close: z.literal(true).optional().describe('Close for everyone'),
+        reopen: z.literal(true).optional().describe('Reopen for everyone'),
+        add_assignees: ids('User IDs to assign'),
+        remove_assignees: ids('User IDs to unassign'),
+        add_shared_labels: ids('Shared label IDs to add'),
+        remove_shared_labels: ids('Shared label IDs to remove'),
+        team: z.string().uuid().optional().describe('Team ID to move the conversation to'),
+        force_team: z
+          .literal(true)
+          .optional()
+          .describe('Needed to move a conversation that already belongs to another team'),
+        add_to_team_inbox: z.literal(true).optional().describe("Move to the team's inbox (needs team)"),
+        add_to_inbox: z.literal(true).optional().describe('Move to Inbox for everyone with access'),
+        subject: z.string().min(1).optional().describe('New conversation subject, inside Missive only'),
+        color: z.string().optional().describe('HEX color, or good / warning / danger'),
         organization: z
           .string()
           .uuid()
-          .describe('Organization ID (required)'),
-
-        // State changes
-        close: z
-          .boolean()
           .optional()
-          .describe('Set to true to close the conversation'),
-        add_shared_labels: z
-          .array(z.string().uuid())
-          .optional()
-          .describe('Label IDs to add to the conversation'),
-        remove_shared_labels: z
-          .array(z.string().uuid())
-          .optional()
-          .describe('Label IDs to remove from the conversation'),
-        add_assignees: z
-          .array(z.string().uuid())
-          .optional()
-          .describe('User IDs to assign to the conversation'),
-        team: z
-          .string()
-          .uuid()
-          .optional()
-          .describe('Team ID to move conversation to'),
-        force_team: z
-          .boolean()
-          .optional()
-          .describe('Force team change even if already in another team'),
-
-        // Content
-        text: z
-          .string()
-          .optional()
-          .describe('Post body text (visible in conversation)'),
-        notification: z
-          .object({
-            title: z.string().describe('Notification title'),
-            body: z.string().describe('Notification body'),
-          })
-          .optional()
-          .describe('Optional notification to display'),
+          .describe('Organization ID. Looked up from the conversation if omitted.'),
       },
     },
-    async (params, extra) => {
-      const data = await getClient(extra).post<PostResponse>('/posts', {
-        posts: {
-          conversation: params.conversation,
-          organization: params.organization,
-          close: params.close,
-          add_shared_labels: params.add_shared_labels,
-          remove_shared_labels: params.remove_shared_labels,
-          add_assignees: params.add_assignees,
-          team: params.team,
-          force_team: params.force_team,
-          text: params.text,
-          notification: params.notification,
-        },
-      });
+    async ({ conversation_id, organization, ...changes }, extra) => {
+      if (Object.values(changes).every((value) => value === undefined)) {
+        return errorResult('Nothing to change: pass at least one change besides conversation_id.');
+      }
+      if (changes.close && changes.reopen) {
+        return errorResult('Pass either close or reopen, not both.');
+      }
+      if (changes.add_to_team_inbox && !changes.team) {
+        return errorResult('add_to_team_inbox needs team.');
+      }
 
-      const actions: string[] = [];
-      if (params.close) actions.push('closed');
-      if (params.add_shared_labels?.length)
-        actions.push(`added ${params.add_shared_labels.length} label(s)`);
-      if (params.remove_shared_labels?.length)
-        actions.push(`removed ${params.remove_shared_labels.length} label(s)`);
-      if (params.add_assignees?.length)
-        actions.push(`assigned ${params.add_assignees.length} user(s)`);
-      if (params.team) actions.push('moved to team');
-      if (params.text) actions.push('added note');
+      const client = getClient(extra);
+      const needsOrganization =
+        changes.add_assignees || changes.remove_assignees || changes.add_shared_labels;
+      if (needsOrganization && !organization) {
+        const data = await client.get<ConversationResponse>(`/conversations/${conversation_id}`);
+        organization = data.conversations?.[0]?.organization?.id;
+        if (!organization) {
+          return errorResult(
+            'This conversation has no organization yet. Pass organization (from list_organizations).'
+          );
+        }
+      }
 
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: JSON.stringify(
-              {
-                post: data.posts[0],
-                actions_performed: actions.length > 0 ? actions : ['created post'],
-                message: 'Post created successfully.',
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
+      const { conversations } = await client.patch<{ conversations: Conversation | Conversation[] }>(
+        `/conversations/${conversation_id}`,
+        { conversations: [{ id: conversation_id, organization, ...changes }] }
+      );
+      return jsonResult({ conversation: [conversations].flat()[0] });
     }
   );
 }
