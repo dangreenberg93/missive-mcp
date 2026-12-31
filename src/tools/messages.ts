@@ -27,7 +27,7 @@ import {
   findMessageInConversation,
   hydrateMessageBodies,
 } from '../message-fetch.js';
-import { htmlToText } from '../draft-body.js';
+import { htmlToReadableText } from '../draft-body.js';
 import { summarizeAttachment } from '../attachment-utils.js';
 
 /**
@@ -41,7 +41,7 @@ function processBody(
 ): string {
   if (!body) return '';
 
-  let processed = stripHtmlFlag ? htmlToText(body) : body;
+  let processed = stripHtmlFlag ? htmlToReadableText(body) : body;
 
   if (format === 'preview') {
     return processed.substring(0, 500) + (processed.length > 500 ? '...' : '');
@@ -197,7 +197,7 @@ Each item has a "type" field ("message", "post", or "comment") to identify what 
 
 Unsent drafts are not part of the timeline. They are returned separately as pending_drafts.
 
-When body_format is "truncated", full message bodies are fetched via GET /messages/{id} because the conversation messages list only includes short previews (~140 chars).
+Tables in emails are shown as Markdown. If a body ends with "truncated", raise max_body_length or use get_message.
 
 To paginate backwards: pass older_than with the oldest_timestamp from the previous response.
 
@@ -219,8 +219,8 @@ Use get_message with message_id and conversation_id if you need a single message
           .describe('Fetch items older than this timestamp (for pagination)'),
         body_format: z
           .enum(['preview', 'truncated'])
-          .default('preview')
-          .describe('How to process message bodies (preview=500 chars, truncated=max_body_length)'),
+          .default('truncated')
+          .describe('truncated = the text of each message, up to max_body_length. preview = about the first 140 characters, enough to see what a thread is about.'),
         strip_html: z
           .boolean()
           .default(true)
@@ -229,7 +229,7 @@ Use get_message with message_id and conversation_id if you need a single message
           .number()
           .min(100)
           .max(10000)
-          .default(2000)
+          .default(4000)
           .describe('Maximum body length for truncated format'),
       },
     },

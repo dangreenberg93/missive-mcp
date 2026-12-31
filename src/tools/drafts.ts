@@ -13,6 +13,7 @@ import type {
   DraftsResponse,
   EmailAddress,
   Message,
+  User,
   UsersResponse,
 } from '../types/missive.js';
 import type { MissiveClient } from '../client.js';
@@ -29,6 +30,7 @@ import {
 } from '../draft-store.js';
 import { tableShape, type EmailTable } from '../email-table.js';
 import { conversationIdOf, fetchMessageById, hydrateMessageBodies } from '../message-fetch.js';
+import { MissiveAPIError } from '../errors.js';
 import { errorResult, jsonResult } from './result.js';
 
 // --- Input schemas ---
@@ -73,7 +75,7 @@ function fromFieldSchema() {
       z.union([emailAddressSchema(), z.string().email()]).optional()
     )
     .describe(
-      'Sender: an address, or {address, name}. Must be a Missive account or alias you can send from. Your default account if omitted.'
+      'Sender: an address, or {address, name}. Must be a Missive account or alias you can send from. If omitted: in a reply, the address the user last wrote from in the thread, otherwise their own. Check from_field in the result.'
     );
 }
 
@@ -175,9 +177,16 @@ function replySubject(subject: string | null | undefined): string {
   return /^re:/i.test(base) ? base : `Re: ${base}`;
 }
 
-async function myEmail(client: MissiveClient): Promise<string[]> {
+const ownAddress = (user?: User): EmailAddress | undefined => (user?.email ? { address: user.email } : undefined);
+
+function usableAddress(field?: EmailAddress | null): EmailAddress | undefined {
+  if (!field?.address) return undefined;
+  return field.name ? { address: field.address, name: field.name } : { address: field.address };
+}
+
+async function currentUser(client: MissiveClient): Promise<User | undefined> {
   const { users } = await client.get<UsersResponse>('/users', { limit: 200 });
-  return users.filter((user) => user.me && user.email).map((user) => user.email);
+  return users.find((user) => user.me);
 }
 
 async function getReplyContext(
@@ -185,11 +194,12 @@ async function getReplyContext(
   requestedConversationId: string,
   options: { messageId?: string; replyAll: boolean; from?: EmailAddress }
 ) {
-  const [{ messages }, { conversations }] = await Promise.all([
+  const [{ messages }, { conversations }, me] = await Promise.all([
     client.get<{ messages: Message[] }>(`/conversations/${requestedConversationId}/messages`, {
       limit: 10, // The API maximum for everything listed inside a conversation.
     }),
     client.get<ConversationResponse>(`/conversations/${requestedConversationId}`),
+    currentUser(client),
   ]);
 
   // A merged conversation answers to its old id but returns the id of the surviving one.
@@ -229,7 +239,7 @@ async function getReplyContext(
   let to = uniqueRecipients(primary, []);
   let cc: EmailAddress[] = [];
   if (options.replyAll) {
-    const mine = [...(await myEmail(client)), ...(options.from ? [options.from.address] : [])];
+    const mine = [...(me?.email ? [me.email] : []), ...(options.from ? [options.from.address] : [])];
     const others = uniqueRecipients([...primary, ...originalTo], mine);
     if (others.length > 0) to = others;
     cc = uniqueRecipients(withAddress(reference.cc_fields), [...mine, ...to.map((field) => field.address)]);
@@ -241,6 +251,8 @@ async function getReplyContext(
     to,
     cc,
     repliedToMessageId: reference.id,
+    // The address I last wrote from here, or else my own.
+    defaultFrom: usableAddress(messages.find((message) => me && message.author?.id === me.id)?.from_field) ?? ownAddress(me),
     isLatestMessage: reference.id === messages[0].id,
   };
 }
@@ -264,6 +276,7 @@ function draftResult({ id, conversationId, stored, problems }: StoredDraft, draf
       bcc_fields: draft.bcc_fields,
       subject: draft.subject,
       attachments: stored?.attachments?.length ? stored.attachments.map((file) => file.filename) : undefined,
+      signature_added: draft.add_default_signature ? /class="missive_signature"/i.test(stored?.body ?? '') : undefined,
       stored_tables: (stored && tableShape(authoredPart(stored.body ?? '')).tables) || undefined,
       stored_text: stored && htmlToText(authoredPart(stored.body ?? '')),
       next_step: verified
@@ -274,13 +287,26 @@ function draftResult({ id, conversationId, stored, problems }: StoredDraft, draf
   };
 }
 
-async function createDraft(client: MissiveClient, input: DraftInput & { tables?: EmailTable[] }) {
+async function createDraft(
+  client: MissiveClient,
+  input: DraftInput & { tables?: EmailTable[] },
+  defaultFrom?: EmailAddress
+) {
   const { tables, ...rest } = input;
-  const draft: DraftInput = { ...rest, body: toDraftHtml(input.body, tables) };
+  // Without a sender Missive stores a draft with no From address, and then adds no signature.
+  const draft: DraftInput = { ...rest, from_field: input.from_field ?? defaultFrom, body: toDraftHtml(input.body, tables) };
   if (!hasContent(draft.body)) {
     return errorResult('The body is empty. No draft was created.');
   }
-  return draftResult(await storeDraft(client, draft), draft);
+  try {
+    return draftResult(await storeDraft(client, draft), draft);
+  } catch (error) {
+    // The guess may not be an address they can send from. Missive refused, so nothing was created.
+    const refused = error instanceof MissiveAPIError && [400, 403, 422].includes(error.status);
+    if (input.from_field || !draft.from_field || !refused) throw error;
+    draft.from_field = undefined;
+    return draftResult(await storeDraft(client, draft), draft);
+  }
 }
 
 // --- Tools ---
@@ -399,7 +425,7 @@ To change the draft afterwards, use update_draft.`,
         quote_previous_message:
           params.quote_previous_message && (!params.reply_to_message_id || context.isLatestMessage),
         add_default_signature: params.add_default_signature,
-      });
+      }, context.defaultFrom);
     }
   );
 
@@ -422,11 +448,11 @@ The draft is NOT sent. It is read back from Missive and compared with what you s
         add_default_signature: signatureSchema(),
       },
     },
-    async (params, extra) =>
-      createDraft(getClient(extra), {
-        ...params,
-        from_field: fromAddress(params.from_field as FromField),
-      })
+    async (params, extra) => {
+      const client = getClient(extra);
+      const from = fromAddress(params.from_field as FromField);
+      return createDraft(client, { ...params, from_field: from }, from ? undefined : ownAddress(await currentUser(client)));
+    }
   );
 
   server.registerTool(

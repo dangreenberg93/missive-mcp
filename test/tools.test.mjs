@@ -167,6 +167,42 @@ test('from_field accepts a plain address, a named one, and an object', async () 
   }
 });
 
+test('a draft always has a sender, so that the signature is added', async () => {
+  const reply = { conversation_id: CONVERSATION, body: 'Hi', add_default_signature: true };
+  const fresh = await connect();
+  assert.equal((await fresh.call('reply_to_conversation', reply)).data.signature_added, true);
+  assert.deepEqual(sentDraft(fresh.missive).from_field, { address: ME });
+
+  // The address they last used in the thread wins.
+  const shared = { ...OUTBOUND, from_field: { address: 'orders@example.com', name: 'Orders' } };
+  const teammate = { ...OUTBOUND, id: randomUUID(), author: { id: 'u2' }, from_field: { address: 'x@example.com' } };
+  const used = await connect({ messages: [teammate, shared, INBOUND] });
+  await used.call('reply_to_conversation', reply);
+  assert.deepEqual(sentDraft(used.missive).from_field, { address: 'orders@example.com', name: 'Orders' });
+
+  // Own address that cannot send: leave the sender open rather than fail. Never do that to a chosen one.
+  const cannot = await connect();
+  cannot.missive.refuseFrom = ME;
+  const email = { to_fields: [{ address: 'a@example.com' }], subject: 'S', body: 'Hi', add_default_signature: true };
+  const open = await cannot.call('create_draft', email);
+  assert.equal(open.isError, false);
+  assert.equal(open.data.signature_added, false);
+  assert.equal((await cannot.call('create_draft', { ...email, from_field: ME })).isError, true);
+});
+
+test('emails are read in full, with tables as Markdown', async () => {
+  const body =
+    '<style>p{}</style><table><tr><td><p>Hi&nbsp;Sam,</p><p>See below:</p>' +
+    '<table><thead><tr><th>Item</th><th>Qty</th></tr></thead><tbody><tr><td>Caps</td><td>1,200</td></tr><tr><td>A|B</td><td></td></tr></tbody></table>' +
+    `Thanks,<br>Vendor ${'x'.repeat(600)}</td></tr></table>`;
+  const { call } = await connect({ messages: [{ ...INBOUND, body, preview: 'Hi Sam' }] });
+  const { data } = await call('get_conversation_timeline', { conversation_id: CONVERSATION });
+  const text = data.timeline[0].data.body;
+  assert.match(text, /^Hi Sam,\nSee below:\n/);
+  assert.ok(text.includes('| Item | Qty |\n| --- | --- |\n| Caps | 1,200 |\n| A\\|B |  |\n'), text);
+  assert.match(text, /Thanks,\nVendor x{600}$/);
+});
+
 test('the timeline shows unsent drafts, and list_drafts shows their text', async () => {
   const { call } = await connect();
   const created = await call('reply_to_conversation', { conversation_id: CONVERSATION, body: 'Find me' });

@@ -204,13 +204,18 @@ export function officialToolsFor(userId: string): OfficialTools {
       }
       const read = (narrowed?.kind ?? PASSED_THROUGH[name]) === 'read';
       try {
-        return (await withClient(userId, (client) =>
+        const result = (await withClient(userId, (client) =>
           client.callTool(
             { name: narrowed?.target ?? name, arguments: { ...args, ...narrowed?.fixed } },
             undefined,
             { timeout: CALL_TIMEOUT_MS }
           )
         )) as CallToolResult;
+        // Its answer says which tool to use next. Other answers can hold email text: leave them alone.
+        if (name === 'create_attachment_upload') {
+          for (const part of result.content) if (part.type === 'text') part.text = inOurNames(part.text) as string;
+        }
+        return result;
       } catch (error) {
         const reason = error instanceof Error ? error.message : 'unknown error';
         const unsure = !read && !(error instanceof OfficialSignInError);

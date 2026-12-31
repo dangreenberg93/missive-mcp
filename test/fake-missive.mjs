@@ -7,7 +7,7 @@ const json = (body, status = 200, headers = {}) =>
   new Response(status === 204 ? null : JSON.stringify(body), { status, headers });
 
 export function fakeMissive({ conversationId, messages = [], sanitize = (html) => html }) {
-  const state = { files: new Map(), calls: [], drafts: new Map(), rateLimitNext: 0, active: 0, maxActive: 0, mergedInto: undefined, sent: [], conversations: [], scheduled: [], failSend: 0, failDelete: false, beforeCreate: undefined };
+  const state = { files: new Map(), calls: [], drafts: new Map(), rateLimitNext: 0, active: 0, maxActive: 0, mergedInto: undefined, sent: [], conversations: [], scheduled: [], failSend: 0, failDelete: false, refuseFrom: undefined, beforeCreate: undefined };
 
   function respond(method, path, query, body) {
     if (state.rateLimitNext > 0) {
@@ -35,12 +35,13 @@ export function fakeMissive({ conversationId, messages = [], sanitize = (html) =
     if (method === 'POST' && path === '/drafts') {
       const draft = body.drafts;
       state.beforeCreate?.(draft);
+      if (draft.from_field && draft.from_field.address === state.refuseFrom) return json({ error: 'cannot send from' }, 400);
       if (draft.send && state.failSend) return json({ error: 'send failed' }, state.failSend);
       const id = randomUUID();
       // Without a conversation id a draft always starts a new conversation.
       const conversation = draft.conversation ?? randomUUID();
       let html = sanitize(draft.body);
-      if (draft.add_default_signature) html += '<div class="missive_signature">Best, Me</div>';
+      if (draft.add_default_signature && draft.from_field) html += '<div class="missive_signature">Best, Me</div>';
       if (draft.quote_previous_message) html += '<div>On Monday, X wrote:</div><div class="missive_quote">old text</div>';
       const attachments = (draft.attachments ?? []).map(({ filename, base64_data }) => {
         const fileId = randomUUID();
