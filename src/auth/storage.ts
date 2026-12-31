@@ -75,9 +75,12 @@ function decrypt(value: EncryptedValue, purpose?: string): string {
   ]).toString('utf8');
 }
 
-/** Hash a PAT to derive a stable userId */
-export function hashPat(pat: string): string {
-  return createHash('sha256').update(pat).digest('hex').slice(0, 16);
+/**
+ * Our id for a Missive user, the same whether they came with an API token or Missive's sign-in.
+ * (Users who connected before that have a 16-character id made from their token. It still works.)
+ */
+export function userIdOf(missiveUserId: string): string {
+  return createHash('sha256').update(`missive-user:${missiveUserId}`).digest('hex').slice(0, 32);
 }
 
 // --- Files ---

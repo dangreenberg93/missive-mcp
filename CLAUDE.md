@@ -118,6 +118,7 @@ API docs: https://missiveapp.com/docs/developers/rest-api
 
 ### Sign-in rules
 
-- People sign in once. Missive's approval is a step inside our sign-in, never a second connector.
+- People sign in with Missive, once, inside our own sign-in. The API token is asked only the first time, or when Missive stops accepting it. Missive has no way to create one from code.
+- A stored user is found by their Missive user id (`userIdOf`), which is the same in the REST API and in Missive's MCP server. An API token must belong to the person who signed in.
 - Signing in and our own tools must work when Missive's MCP server is down, declined or changed.
 - `/missive/callback` must check the flow cookie. Without it, a person could be tricked into approving their Missive for someone else's account.

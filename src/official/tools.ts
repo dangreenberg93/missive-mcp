@@ -220,6 +220,27 @@ export function officialToolsFor(userId: string): OfficialTools {
   };
 }
 
+export interface MissivePerson {
+  id: string;
+  email: string;
+}
+
+/** Who approved this access. Their id is the same one the REST API uses. */
+export async function personOfGrant(accessToken: string): Promise<MissivePerson> {
+  const client = await connect(accessToken);
+  const result = (await client.callTool({ name: 'search_users', arguments: { current_user: true } }, undefined, {
+    timeout: 15_000,
+  })) as CallToolResult;
+  const text = result.content.map((part) => (part.type === 'text' ? part.text : '')).join('\n');
+  // <users><user id="…" name="…" email="…" current_user="true" … /></users>
+  const users = text.match(/<user\s[^>]*>/g) ?? [];
+  const id = users[0]?.match(/\sid="([0-9a-f-]{36})"/)?.[1];
+  if (result.isError || users.length !== 1 || !id || !/\scurrent_user="true"/.test(users[0])) {
+    throw new Error('Missive did not say who signed in');
+  }
+  return { id, email: users[0].match(/\semail="([^"]*)"/)?.[1] ?? 'your account' };
+}
+
 function titleOf(name: string): string {
   return name.split('_').map((word) => word[0].toUpperCase() + word.slice(1)).join(' ');
 }

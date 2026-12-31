@@ -25,7 +25,7 @@ Use `get_conversation_timeline` to fetch all three types interleaved chronologic
 
 ## If a tool is missing
 
-Search of email text, archive and snooze, rules, calendars and email folders need the user's approval at Missive. If those tools are not listed, tell the user to disconnect and connect the Missive connector again. Do not use another action in their place.
+Search of email text, archive and snooze, rules, calendars and email folders need the user to have signed in with Missive. If those tools are not listed, tell the user to disconnect and connect the Missive connector again and sign in with Missive. Do not use another action in their place.
 
 ## Replying
 

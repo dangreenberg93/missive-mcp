@@ -1,7 +1,7 @@
 /** One sign-in that also connects Missive's own MCP server, and the tools that come from it. */
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
@@ -27,7 +27,7 @@ after(() => {
   server.stop();
   official.close();
 });
-beforeEach(() => Object.assign(official, { down: false, refreshable: true, calls: [] }));
+beforeEach(() => Object.assign(official, { down: false, anonymous: false, refreshable: true, calls: [] }));
 
 /** A browser with cookies. */
 function browser() {
@@ -51,14 +51,25 @@ function browser() {
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     state: 'client-state',
   };
+  const post = async (path, data) => {
+    const response = await go(`${server.url}${path}`, { method: 'POST', body: new URLSearchParams(data) });
+    return { status: response.status, to: response.headers.get('location'), html: await response.text() };
+  };
   return {
-    jar,
     go,
-    form: () => go(`${server.url}/authorize-form?${new URLSearchParams(request)}`),
-    submit: async (data) => {
-      const response = await go(`${server.url}/authorize-submit`, { method: 'POST', body: new URLSearchParams({ ...request, ...data }) });
+    /** Clicks "Sign in with Missive" and returns the address of Missive's page. */
+    start: async () => {
+      const page = await (await go(`${server.url}/authorize-form?${new URLSearchParams(request)}`)).text();
+      assert.match(page, /client\.example/);
+      return post('/missive/start', request);
+    },
+    /** Approves (or not) at Missive as `person`, and comes back to us. */
+    approve: async (toMissive, person, params = { code: 'good' }) => {
+      official.person = person;
+      const response = await go(callback(toMissive, params));
       return { status: response.status, to: response.headers.get('location'), html: await response.text() };
     },
+    paste: (html, pat) => post('/authorize-submit', { step: html.match(/name="step" value="([^"]+)"/)[1], pat }),
     token: async (location) => {
       const url = new URL(location);
       assert.equal(url.origin + url.pathname, REDIRECT);
@@ -88,13 +99,17 @@ async function rpc(token, method, params = {}) {
 }
 const names = async (token) => (await rpc(token, 'tools/list')).tools.map((t) => t.name);
 const call = (token, name, args = {}) => rpc(token, 'tools/call', { name, arguments: args });
-const newPat = () => `test-token-${randomBytes(12).toString('hex')}`;
+const patOf = (person) => `test-token-${person}`;
 
-async function connect(pat = newPat(), user = browser()) {
-  const { to } = await user.submit({ pat });
+/** A first sign-in: Missive, then the API token. */
+async function connect(person = randomUUID()) {
+  const user = browser();
+  const { to } = await user.start();
   assert.ok(to.startsWith(`${official.url}/oauth/authorize?`));
-  const back = await user.go(callback(to, { code: 'good' }));
-  return { user, pat, token: await user.token(back.headers.get('location')) };
+  const page = await user.approve(to, person);
+  assert.match(page.html, new RegExp(`signed in as <strong>${person}@example`));
+  const done = await user.paste(page.html, patOf(person));
+  return { person, token: await user.token(done.to) };
 }
 
 test('one sign-in gives both sets of tools, and theirs are limited and labelled', async () => {
@@ -129,28 +144,55 @@ test('narrowed tools cannot be used for anything else', async () => {
   assert.deepEqual(official.calls[1], { name: 'compose_draft', arguments: { ...ids, mode: 'update' } });
 });
 
-test('connecting again takes one click: no token and no approval', async () => {
-  const { user } = await connect();
-  const page = await (await user.form()).text();
-  assert.match(page, /Continue as me@example\.com/);
-  assert.doesNotMatch(page, /<input type="password"/);
-  const { to } = await user.submit({ known: '1' });
-  assert.ok((await names(await user.token(to))).includes('search_rules'));
-  assert.match((await user.submit({ switch: '1' })).html, /<input type="password"/);
+test('after the first time, signing in with Missive is enough on any computer', async () => {
+  const { person } = await connect();
+  const elsewhere = browser();
+  const { to } = await elsewhere.approve((await elsewhere.start()).to, person);
+  const available = await names(await elsewhere.token(to));
+  assert.ok(available.includes('search_rules') && available.includes('send_draft'));
   assert.equal(official.registrations, 1);
 
-  // Another browser knows nobody.
-  assert.match(await (await browser().form()).text(), /<input type="password"/);
-  assert.equal((await browser().submit({ known: '1' })).status, 400);
+  // Someone else is not recognised as them.
+  const other = browser();
+  assert.match((await other.approve((await other.start()).to, randomUUID())).html, /<input type="password"/);
 });
 
-test('declining the approval, or Missive being down, still signs in with our own tools', async () => {
+test('a stored API token that Missive no longer accepts is asked for again', async () => {
+  const { person } = await connect();
   const user = browser();
-  const { to } = await user.submit({ pat: newPat() });
-  const back = await user.go(callback(to, { error: 'access_denied' }));
-  const declined = await names(await user.token(back.headers.get('location')));
-  assert.ok(declined.includes('send_draft') && !declined.includes('search_rules'));
+  const { to } = await user.start();
+  writeFileSync(join(DATA_DIR, 'refuse-tokens'), '');
+  const page = await user.approve(to, person);
+  rmSync(join(DATA_DIR, 'refuse-tokens'));
+  assert.match(page.html, /<input type="password"/);
+  assert.equal((await user.paste(page.html, `${patOf(person)}-new`)).status, 302);
+});
 
+test('the API token must belong to the person who signed in', async () => {
+  const user = browser();
+  const page = await user.approve((await user.start()).to, randomUUID());
+  const wrong = await user.paste(page.html, patOf(randomUUID()));
+  assert.equal(wrong.status, 400);
+  assert.match(wrong.html, /This token belongs to .* but you signed in as/);
+  const refused = await user.paste(wrong.html, 'revoked-token-0123456789');
+  assert.match(refused.html, /did not accept this API token/);
+});
+
+test("without Missive's sign-in, the API token alone gives our own tools", async () => {
+  const onlyOurs = async (user, html) => {
+    assert.match(html, /will be off/);
+    const available = await names(await user.token((await user.paste(html, patOf(randomUUID()))).to));
+    assert.ok(available.includes('send_draft') && !available.includes('search_rules'));
+  };
+  const declined = browser();
+  await onlyOurs(declined, (await declined.approve((await declined.start()).to, randomUUID(), { error: 'access_denied' })).html);
+  const badCode = browser();
+  await onlyOurs(badCode, (await badCode.approve((await badCode.start()).to, randomUUID(), { code: 'bad' })).html);
+  official.anonymous = true;
+  const unknown = browser();
+  await onlyOurs(unknown, (await unknown.approve((await unknown.start()).to, randomUUID())).html);
+
+  official.anonymous = false;
   const { token } = await connect();
   official.down = true;
   assert.ok((await names(token)).includes('send_draft'));
@@ -159,15 +201,15 @@ test('declining the approval, or Missive being down, still signs in with our own
   assert.match(failed.content[0].text, /check before trying again/);
 });
 
-test("an approval link does not work in someone else's browser, or twice", async () => {
+test("a sign-in link does not work in someone else's browser, or twice", async () => {
   const attacker = browser();
-  const { to } = await attacker.submit({ pat: newPat() });
-  const link = callback(to, { code: 'good' });
-  assert.equal((await browser().go(link)).status, 400);
-  const victim = await connect();
-  assert.equal((await victim.user.go(link)).status, 400);
-  assert.equal((await attacker.go(link)).status, 302);
-  assert.equal((await attacker.go(link)).status, 400);
+  const { to } = await attacker.start();
+  assert.equal((await browser().approve(to, randomUUID())).status, 400);
+  const halfway = browser();
+  await halfway.start();
+  assert.equal((await halfway.approve(to, randomUUID())).status, 400);
+  assert.equal((await attacker.approve(to, randomUUID())).status, 200);
+  assert.equal((await attacker.approve(to, randomUUID())).status, 400);
   assert.equal((await attacker.go(`${server.url}/missive/callback?state=x.y.z&code=good`)).status, 400);
 });
 
@@ -181,24 +223,20 @@ test('an expired token is renewed once, however many calls wait for it', async (
   assert.equal(official.refreshes, 1);
 });
 
-test('when the approval has ended, the rest keeps working and reconnecting asks for it again', async () => {
-  const { token, user } = await connect();
+test('when the approval has ended, the rest keeps working', async () => {
+  const { token } = await connect();
   official.access.clear();
   official.refreshable = false;
   assert.match((await call(token, 'search_rules')).content[0].text, /connect the Missive connector again/);
   assert.match((await call(token, 'list_organizations')).content[0].text, /Test Org/);
-  assert.ok((await user.submit({ known: '1' })).to.startsWith(official.url));
 });
 
-test('a refused API token is explained, and nothing secret is stored in the clear', async () => {
-  const refused = await browser().submit({ pat: 'revoked-token-0123456789' });
-  assert.equal(refused.status, 400);
-  assert.match(refused.html, /did not accept/);
-  const { pat } = await connect();
+test('nothing secret is stored in the clear', async () => {
+  const { person } = await connect();
   for (const dir of ['users', 'official']) {
     for (const file of readdirSync(join(DATA_DIR, dir))) {
       const text = readFileSync(join(DATA_DIR, dir, file), 'utf8');
-      assert.ok(!text.includes(pat) && !/"[ar]-[0-9a-f]{8}-/.test(text));
+      assert.ok(!text.includes(person) && !/"[ar]-[0-9a-f]{8}-/.test(text));
     }
   }
 });

@@ -50,7 +50,7 @@ Add to your Claude Desktop configuration (`claude_desktop_config.json`):
 
 ### Remote Mode (Hosted)
 
-Runs an HTTP server with OAuth. Each user provides their own Missive PAT through a browser-based authorization flow.
+Runs an HTTP server with OAuth. Each user signs in with Missive in the browser, and gives their Missive API token the first time.
 
 ```bash
 export ENCRYPTION_KEY="$(openssl rand -hex 32)"
@@ -69,10 +69,10 @@ Point MCP clients at `{BASE_URL}/mcp`. The server handles OAuth automatically:
 
 1. Client discovers endpoints via `/.well-known/oauth-authorization-server`
 2. Client registers dynamically via `/register`
-3. User is redirected to a form to paste their Missive API token
-4. Server validates the token, encrypts and stores it
-5. Missive asks the user to approve access for its own MCP server. Declining leaves out only the passed-through tools
-6. Server issues OAuth tokens. Connecting again in the same browser takes one click
+3. User signs in with Missive and approves access to its own MCP server
+4. The first time only, the user pastes a Missive API token. The REST API accepts nothing else, and tokens can only be created by hand. The server checks that it belongs to the person who signed in, and stores it encrypted
+5. Server issues OAuth tokens. From then on, signing in with Missive is enough, on any computer
+6. If the sign-in at Missive is declined or not working, the API token alone gives every tool except the passed-through ones
 7. Client uses bearer tokens to call `/mcp`
 
 PATs are encrypted at rest with AES-256-GCM. Access tokens expire after 1 hour, refresh tokens after 30 days. Tokens are sealed values that any instance can check, so several instances can share one `DATA_DIR`. Run one, though: Missive's refresh tokens may work only once, and two instances could spend the same one. A token cannot be revoked on its own: revoke the user's API token in Missive instead.
@@ -120,7 +120,7 @@ Every tool is marked read-only or write (`src/tool-catalog.ts`), so Claude lists
 
 ### From Missive's own server
 
-The REST API has no search of email text, archive, snooze, rules, calendars or email folders. Missive's MCP server does, so these are passed through to it. They appear once the user has approved access, which is the last step of the same sign-in.
+The REST API has no search of email text, archive, snooze, rules, calendars or email folders. Missive's MCP server does, so these are passed through to it. They appear once the user has signed in with Missive.
 
 | Tool | Description |
 |------|-------------|

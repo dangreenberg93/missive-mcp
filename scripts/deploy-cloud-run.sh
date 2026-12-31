@@ -122,7 +122,7 @@ Add to Cursor (~/.cursor/mcp.json):
 Each team member:
 1. Restarts Cursor after adding the MCP server
 2. Completes OAuth when prompted
-3. Pastes their Missive API token (Missive → Settings → API → Create token)
-   Requires Missive Productive plan.
+3. Signs in with Missive, and the first time pastes an API token
+   (Missive → Settings → API → Create a new token). Requires Missive Productive plan.
 
 EOF

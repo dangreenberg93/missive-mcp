@@ -15,15 +15,16 @@ export async function fakeOfficial() {
     registrations: 0,
     refreshes: 0,
     calls: [],
-    access: new Set(),
-    refresh: new Set(),
+    person: randomUUID(),
+    access: new Map(), // token -> user id
+    refresh: new Map(),
     authorize: undefined,
     tools: ['search_conversations', 'update_conversation', 'compose_draft', 'deliver_draft', 'create_post', 'search_rules', 'manage_rules', 'brand_new_tool'].map((n) => tool(n)),
   };
-  const issue = () => {
+  const issue = (person) => {
     const tokens = { access_token: `a-${randomUUID()}`, refresh_token: `r-${randomUUID()}`, expires_in: 3600 };
-    state.access.add(tokens.access_token);
-    state.refresh.add(tokens.refresh_token);
+    state.access.set(tokens.access_token, person);
+    state.refresh.set(tokens.refresh_token, person);
     return tokens;
   };
   const server = createServer(async (req, res) => {
@@ -41,12 +42,13 @@ export async function fakeOfficial() {
     if (req.url === '/oauth/token') {
       const form = Object.fromEntries(new URLSearchParams(raw));
       if (form.grant_type === 'authorization_code') {
-        return form.code === 'good' && form.code_verifier ? send(200, issue()) : send(400, { error: 'invalid_grant' });
+        return form.code === 'good' && form.code_verifier ? send(200, issue(state.person)) : send(400, { error: 'invalid_grant' });
       }
       state.refreshes++;
       // Each refresh token works once.
+      const person = state.refresh.get(form.refresh_token);
       if (!state.refreshable || !state.refresh.delete(form.refresh_token)) return send(400, { error: 'invalid_grant' });
-      return send(200, issue());
+      return send(200, issue(person));
     }
     if (req.method !== 'POST') return send(405);
     if (!state.access.has(req.headers.authorization?.slice(7))) return send(401);
@@ -57,6 +59,11 @@ export async function fakeOfficial() {
       return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } });
     }
     if (method === 'tools/list') return reply({ tools: state.tools });
+    if (params.name === 'search_users') {
+      const id = state.access.get(req.headers.authorization.slice(7));
+      const user = `<user id="${id}" name="A &quot;B&quot;" email="${id}@example.com" current_user="true" organization_ids="o" />`;
+      return reply({ content: [{ type: 'text', text: state.anonymous ? '<users></users>' : `<users>${user}</users>` }] });
+    }
     state.calls.push(params);
     return reply({ content: [{ type: 'text', text: `official ${params.name}` }] });
   });

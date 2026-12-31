@@ -2,8 +2,8 @@
  * Sign-in to Missive's own MCP server, on behalf of one user.
  *
  * It has what the REST API lacks: keyword search, archive, snooze, rules, calendars and email
- * folders. It takes OAuth only, not the user's API token. The user approves it once, as the last
- * step of signing in to us (see server.ts), and we keep the approval alive with refresh tokens.
+ * folders. It takes OAuth only, not the user's API token. The user approves it when they sign
+ * in to us (see server.ts), and we keep the approval alive with refresh tokens.
  */
 
 import { createHash, randomBytes } from 'crypto';
@@ -26,7 +26,7 @@ const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 export class OfficialSignInError extends Error {
   constructor() {
     super(
-      'This needs a fresh approval from Missive. Disconnect and connect the Missive connector again in Claude; there is no API token to paste this time. The other Missive tools keep working.'
+      'This needs a fresh approval from Missive. Disconnect and connect the Missive connector again in Claude and sign in with Missive. There is no API token to paste. The other Missive tools keep working.'
     );
   }
 }
@@ -82,20 +82,26 @@ export async function startApproval(callbackUrl: string) {
   return { officialClient, verifier, url };
 }
 
-function save(userId: string, clientId: string, tokens: TokenResponse, previousRefresh?: string): string {
-  storage.storeOfficialGrant(userId, {
+function toGrant(clientId: string, tokens: TokenResponse, previousRefresh?: string): storage.OfficialGrant {
+  return {
     clientId,
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token ?? previousRefresh,
     expiresAt: Date.now() + (tokens.expires_in ?? 3600) * 1000,
-  });
-  return tokens.access_token;
+  };
 }
 
-export async function finishApproval(
-  userId: string,
-  { code, officialClient, verifier, callbackUrl }: { code: string; officialClient: string; verifier: string; callbackUrl: string }
-): Promise<void> {
+export async function finishApproval({
+  code,
+  officialClient,
+  verifier,
+  callbackUrl,
+}: {
+  code: string;
+  officialClient: string;
+  verifier: string;
+  callbackUrl: string;
+}): Promise<storage.OfficialGrant> {
   const response = await authPost(
     '/oauth/token',
     new URLSearchParams({
@@ -108,7 +114,7 @@ export async function finishApproval(
     })
   );
   if (!response.ok) throw new Error(`Missive refused the sign-in code: HTTP ${response.status}`);
-  save(userId, officialClient, (await response.json()) as TokenResponse);
+  return toGrant(officialClient, (await response.json()) as TokenResponse);
 }
 
 const refreshing = new Map<string, Promise<string>>();
@@ -141,7 +147,11 @@ async function refreshToken(userId: string, grant: storage.OfficialGrant, reject
       resource: OFFICIAL_MCP_URL,
     })
   );
-  if (response.ok) return save(userId, grant.clientId, (await response.json()) as TokenResponse, grant.refreshToken);
+  if (response.ok) {
+    const renewed = toGrant(grant.clientId, (await response.json()) as TokenResponse, grant.refreshToken);
+    storage.storeOfficialGrant(userId, renewed);
+    return renewed.accessToken;
+  }
 
   // During a deploy the other instance may have refreshed first. Its result, or a token that has
   // a few minutes left, still works.
@@ -152,14 +162,4 @@ async function refreshToken(userId: string, grant: storage.OfficialGrant, reject
     throw new OfficialSignInError();
   }
   throw new Error(`Missive's sign-in service answered HTTP ${response.status}. Try again shortly.`);
-}
-
-/** Whether the user has an approval that still works. */
-export async function hasOfficialApproval(userId: string): Promise<boolean> {
-  try {
-    await officialToken(userId);
-    return true;
-  } catch {
-    return false;
-  }
 }

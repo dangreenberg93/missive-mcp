@@ -3,8 +3,8 @@
 /**
  * Missive MCP Server — remote HTTP entry point
  *
- * Hosted server where each user provides their own Missive PAT through
- * the standard MCP OAuth flow. Our server IS the OAuth authorization server.
+ * Hosted server where each user signs in with Missive, and gives their Missive API token once,
+ * through the standard MCP OAuth flow. Our server IS the OAuth authorization server.
  */
 
 import { randomBytes } from 'crypto';
@@ -19,16 +19,20 @@ import { redirectUriMatches } from '@modelcontextprotocol/sdk/server/auth/handle
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { MissiveOAuthProvider } from './auth/provider.js';
-import { renderAuthorizeForm } from './auth/authorize-page.js';
-import { getClient, getUserPat, hashPat, seal, storeCode, storeUser, unseal } from './auth/storage.js';
+import { renderSignInPage, renderTokenPage } from './auth/authorize-page.js';
 import {
-  finishApproval,
-  hasOfficialApproval,
-  officialEnabled,
-  startApproval,
-} from './official/connection.js';
-import { forgetOfficialSession, officialToolsFor } from './official/tools.js';
-import { AuthError, MissiveAPIError } from './errors.js';
+  getClient,
+  getUserPat,
+  seal,
+  storeCode,
+  storeOfficialGrant,
+  storeUser,
+  unseal,
+  userIdOf,
+} from './auth/storage.js';
+import { finishApproval, officialEnabled, startApproval } from './official/connection.js';
+import { forgetOfficialSession, officialToolsFor, personOfGrant, type MissivePerson } from './official/tools.js';
+import { AuthError } from './errors.js';
 import { MissiveClient, getClientForToken } from './client.js';
 import type { ClientResolver } from './types/tools.js';
 import type { UsersResponse } from './types/missive.js';
@@ -85,13 +89,15 @@ function isRegisteredRedirect(clientId: string, redirectUri: string): boolean {
 
 // --- Sign-in ---
 //
-// One pass through the browser: our form (an API token the first time, one click after that), then
-// Missive's own approval page if it has not been given yet, then back to the client.
+// Our page, then Missive's own sign-in and approval, then back to the client. Missive tells us who
+// the person is, which finds the API token they gave us before. Only the first time, or when that
+// token has stopped working, a second page asks for it.
+//
+// If Missive's sign-in is declined or not working, the token alone is enough: they get our own
+// tools without the ones from Missive's MCP server.
 
 const CALLBACK_URL = new URL('/missive/callback', BASE_URL).toString();
-const BROWSER_COOKIE = 'missive_mcp_user';
 const FLOW_COOKIE = 'missive_mcp_flow';
-const BROWSER_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const FLOW_TTL_MS = 15 * 60 * 1000;
 
 interface ClientRequest {
@@ -100,40 +106,48 @@ interface ClientRequest {
   codeChallenge: string;
   state?: string;
 }
-interface Browser {
-  userId: string;
-  name: string;
-}
+/** What travels through Missive's sign-in and back, sealed. */
 interface Approval {
   request: ClientRequest;
-  userId: string;
   nonce: string;
   officialClient: string;
   verifier: string;
 }
+/** What the token page carries, sealed. */
+interface TokenStep {
+  request: ClientRequest;
+  signedIn?: MissivePerson;
+}
 
-// Lax: sent when Missive redirects back to us, but not when another site posts our form.
-const cookieOptions = (maxAge: number) =>
-  ({ httpOnly: true, sameSite: 'lax', secure: issuerUrl.protocol === 'https:', path: '/', maxAge }) as const;
+const form = express.urlencoded({ extended: false });
 
 function readCookie(req: express.Request, name: string): string | undefined {
   const found = req.headers.cookie?.split(/;\s*/).find((pair) => pair.startsWith(`${name}=`));
   return found?.slice(name.length + 1);
 }
 
-/** Who signed in here before, if their stored API token still exists. */
-function knownBrowser(req: express.Request): Browser | undefined {
-  const browser = unseal<Browser>('browser', readCookie(req, BROWSER_COOKIE));
-  return browser && getUserPat(browser.userId) ? browser : undefined;
-}
-
-function sendForm(res: express.Response, request: ClientRequest, options: { knownAs?: string; error?: string } = {}) {
+function sendPage(res: express.Response, status: number, html: string): void {
   res
-    .status(options.error ? 400 : 200)
+    .status(status)
     .set('Content-Security-Policy', "frame-ancestors 'none'")
     .set('Cache-Control', 'no-store')
     .type('html')
-    .send(renderAuthorizeForm({ ...request, ...options, clientHost: new URL(request.redirectUri).host }));
+    .send(html);
+}
+
+const clientHost = (request: ClientRequest) => new URL(request.redirectUri).host;
+
+function askForToken(res: express.Response, step: TokenStep, error?: string, status = 400): void {
+  sendPage(
+    res,
+    error ? status : 200,
+    renderTokenPage({
+      clientHost: clientHost(step.request),
+      fields: { step: seal('token-step', step, FLOW_TTL_MS) },
+      signedInAs: step.signedIn?.email,
+      error,
+    })
+  );
 }
 
 /** The request from the query or form, or undefined after answering 400. */
@@ -164,72 +178,120 @@ function finishSignIn(res: express.Response, request: ClientRequest, userId: str
   res.redirect(redirectUrl.toString());
 }
 
+/** Whose API token this is. Throws AuthError when Missive refuses the token. */
+async function ownerOfToken(pat: string): Promise<MissivePerson> {
+  const { users } = await new MissiveClient(pat).get<UsersResponse>('/users', { limit: 200 });
+  const me = users.find((user) => user.me);
+  if (!me) throw new Error('Missive did not say whose API token this is');
+  return { id: me.id, email: me.email ?? me.name ?? 'your account' };
+}
+
+async function hasWorkingToken(userId: string): Promise<boolean> {
+  const pat = getUserPat(userId);
+  if (!pat) return false;
+  try {
+    await ownerOfToken(pat);
+    return true;
+  } catch (error) {
+    return !(error instanceof AuthError); // Do not ask for a new token because Missive is slow.
+  }
+}
+
+const reasonOf = (error: unknown) => (error instanceof Error ? error.message : 'unknown error');
+
 app.get('/authorize-form', (req, res) => {
+  const { client_id, redirect_uri, code_challenge, state } = req.query as Record<string, string>;
   const request = clientRequest(req.query as Record<string, string>, res);
-  if (request) sendForm(res, request, { knownAs: knownBrowser(req)?.name });
+  if (!request) return;
+  if (!officialEnabled) return askForToken(res, { request });
+  const fields = { client_id, redirect_uri, code_challenge, state };
+  sendPage(res, 200, renderSignInPage({ clientHost: clientHost(request), fields }));
 });
 
-app.post('/authorize-submit', express.urlencoded({ extended: false }), async (req, res) => {
+const WITHOUT_MISSIVE =
+  'You can still connect with an API token. Searching email text, archiving, rules and calendars will be off until you connect again and sign in with Missive.';
+
+app.post('/missive/start', form, async (req, res) => {
   const request = clientRequest(req.body, res);
   if (!request) return;
-  if (req.body.switch) return sendForm(res, request);
-
-  const known = req.body.known ? knownBrowser(req) : undefined;
-  const pat: string | undefined = known ? getUserPat(known.userId) : req.body.pat;
-  if (!pat) return sendForm(res, request, { error: 'Paste your Missive API token.' });
-
-  let browser: Browser;
   try {
-    const { users } = await new MissiveClient(pat).get<UsersResponse>('/users', { limit: 200 });
-    const me = users.find((user) => user.me);
-    browser = { userId: hashPat(pat), name: me?.email || me?.name || 'the same account' };
-  } catch (error) {
-    return sendForm(res, request, {
-      error:
-        error instanceof AuthError || !(error instanceof MissiveAPIError) || error.status < 500
-          ? 'Missive did not accept this API token. Check it and paste it again.'
-          : 'Missive did not answer. Try again in a moment.',
+    const { officialClient, verifier, url } = await startApproval(CALLBACK_URL);
+    const nonce = randomBytes(16).toString('hex');
+    const approval: Approval = { request, nonce, officialClient, verifier };
+    res.cookie(FLOW_COOKIE, nonce, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: issuerUrl.protocol === 'https:',
+      path: '/',
+      maxAge: FLOW_TTL_MS,
     });
+    res.redirect(url(seal('approval', approval, FLOW_TTL_MS)));
+  } catch (error) {
+    console.error(`Missive sign-in could not start: ${reasonOf(error)}`);
+    askForToken(res, { request }, `Missive's sign-in is not answering. ${WITHOUT_MISSIVE}`, 200);
   }
-  storeUser(browser.userId, pat);
-  res.cookie(BROWSER_COOKIE, seal('browser', browser, BROWSER_TTL_MS), cookieOptions(BROWSER_TTL_MS));
-
-  if (officialEnabled && !(await hasOfficialApproval(browser.userId))) {
-    try {
-      const { officialClient, verifier, url } = await startApproval(CALLBACK_URL);
-      const nonce = randomBytes(16).toString('hex');
-      const approval: Approval = { request, userId: browser.userId, nonce, officialClient, verifier };
-      res.cookie(FLOW_COOKIE, nonce, cookieOptions(FLOW_TTL_MS));
-      res.redirect(url(seal('approval', approval, FLOW_TTL_MS)));
-      return;
-    } catch (error) {
-      // Signing in must not depend on Missive's MCP server: go on with our own tools.
-      console.error(`Missive MCP approval could not start: ${error instanceof Error ? error.message : 'unknown error'}`);
-    }
-  }
-  finishSignIn(res, request, browser.userId);
 });
 
 app.get('/missive/callback', async (req, res) => {
   const { state, code } = req.query as Record<string, string | undefined>;
   const approval = unseal<Approval>('approval', state);
   // The cookie proves that this browser started the flow. Without it, someone could send their own
-  // approval link to a colleague and have that person's Missive connected to their account.
+  // sign-in link to a colleague and receive access to that person's Missive.
   if (!approval || readCookie(req, FLOW_COOKIE) !== approval.nonce) {
     res.status(400).send('This sign-in has expired. Go back to Claude and connect again.');
     return;
   }
   res.clearCookie(FLOW_COOKIE, { path: '/' });
-  if (code) {
-    try {
-      await finishApproval(approval.userId, { ...approval, code, callbackUrl: CALLBACK_URL });
-      forgetOfficialSession(approval.userId);
-    } catch (error) {
-      console.error(`Missive MCP approval failed: ${error instanceof Error ? error.message : 'unknown error'}`);
-    }
+  const { request } = approval;
+  if (!code) return askForToken(res, { request }, `Access was not approved in Missive. ${WITHOUT_MISSIVE}`, 200);
+
+  try {
+    const grant = await finishApproval({ ...approval, code, callbackUrl: CALLBACK_URL });
+    const signedIn = await personOfGrant(grant.accessToken);
+    const userId = userIdOf(signedIn.id);
+    storeOfficialGrant(userId, grant);
+    forgetOfficialSession(userId);
+    if (await hasWorkingToken(userId)) finishSignIn(res, request, userId);
+    else askForToken(res, { request, signedIn });
+  } catch (error) {
+    console.error(`Missive sign-in failed: ${reasonOf(error)}`);
+    askForToken(res, { request }, `Missive's sign-in did not work. ${WITHOUT_MISSIVE}`, 200);
   }
-  // Declined or failed: they still get every tool that needs only the API token.
-  finishSignIn(res, approval.request, approval.userId);
+});
+
+app.post('/authorize-submit', form, async (req, res) => {
+  const step = unseal<TokenStep>('token-step', req.body.step);
+  if (!step) {
+    res.status(400).send('This sign-in has expired. Go back to Claude and connect again.');
+    return;
+  }
+  const pat = String(req.body.pat ?? '').trim();
+  if (!pat) return askForToken(res, step, 'Paste your Missive API token.');
+
+  let owner: MissivePerson;
+  try {
+    owner = await ownerOfToken(pat);
+  } catch (error) {
+    const refused = error instanceof AuthError;
+    if (!refused) console.error(`API token check failed: ${reasonOf(error)}`);
+    return askForToken(
+      res,
+      step,
+      refused
+        ? 'Missive did not accept this API token. Check it and paste it again.'
+        : 'Missive did not answer. Try again in a moment.'
+    );
+  }
+  if (step.signedIn && step.signedIn.id !== owner.id) {
+    return askForToken(
+      res,
+      step,
+      `This token belongs to ${owner.email}, but you signed in as ${step.signedIn.email}. Paste a token from the account you signed in with.`
+    );
+  }
+  const userId = userIdOf(owner.id);
+  storeUser(userId, pat);
+  finishSignIn(res, step.request, userId);
 });
 
 // --- MCP endpoints (protected by bearer auth) ---

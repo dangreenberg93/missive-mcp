@@ -1,9 +1,8 @@
 /**
  * OAuthServerProvider implementation for the Missive MCP server.
  *
- * Since Missive has no OAuth provider, our server IS the authorization server.
- * Users paste their Missive PAT into a form, we validate it, encrypt+store it,
- * and issue OAuth tokens that map back to the stored PAT.
+ * Our server IS the authorization server for MCP clients. Users sign in with Missive and give
+ * their Missive PAT once (see server.ts). We issue OAuth tokens that map back to the stored PAT.
  */
 
 import { randomBytes } from 'crypto';
@@ -45,7 +44,7 @@ export class MissiveOAuthProvider implements OAuthServerProvider {
   }
 
   /**
-   * Redirect the browser to our PAT form page, passing OAuth params as query parameters.
+   * Redirect the browser to our sign-in page, passing OAuth params as query parameters.
    */
   async authorize(
     client: OAuthClientInformationFull,

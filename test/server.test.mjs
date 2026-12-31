@@ -71,7 +71,9 @@ test('sign-in, calls and refresh work whichever instance answers', async () => {
   const verifier = randomBytes(32).toString('base64url');
   const code_challenge = createHash('sha256').update(verifier).digest('base64url');
 
-  const submitted = await form(`${two}/authorize-submit`, { pat: PAT, client_id, redirect_uri: REDIRECT, code_challenge });
+  const page = await fetch(`${one}/authorize-form?${new URLSearchParams({ client_id, redirect_uri: REDIRECT, code_challenge })}`);
+  const step = (await page.text()).match(/name="step" value="([^"]+)"/)[1];
+  const submitted = await form(`${two}/authorize-submit`, { pat: PAT, step });
   assert.equal(submitted.status, 302);
   const code = new URL(submitted.headers.get('location')).searchParams.get('code');
 
@@ -115,6 +117,7 @@ test('the sign-in form refuses a redirect address the client did not register', 
   const client_id = await register(one);
   const evil = { client_id, redirect_uri: 'https://evil.example/', code_challenge: 'x' };
   assert.equal((await fetch(`${one}/authorize-form?${new URLSearchParams(evil)}`)).status, 400);
-  assert.equal((await form(`${one}/authorize-submit`, { ...evil, pat: PAT })).status, 400);
-  assert.equal((await form(`${one}/authorize-submit`, { ...evil, pat: PAT, client_id: '../users' })).status, 400);
+  assert.equal((await form(`${one}/missive/start`, evil)).status, 400);
+  assert.equal((await form(`${one}/missive/start`, { ...evil, client_id: '../users' })).status, 400);
+  assert.equal((await form(`${one}/authorize-submit`, { step: 'x.y.z', pat: PAT })).status, 400);
 });
